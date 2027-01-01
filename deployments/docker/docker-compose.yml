@@ -16,7 +16,7 @@
 
 services:
   sniproxy-gateway:
-    image: ${GATEWAY_IMAGE:-sniproxy-gateway:dev}
+    image: ${GATEWAY_IMAGE:-sniproxy-gateway:v0.1.0-test}
     container_name: sniproxy-gateway
     restart: unless-stopped
     # 正式网关部署默认强制启用严格白名单模式（Fail-Closed，配置缺失或错误时直接退出，绝不开放代理）

@@ -13,19 +13,23 @@ import (
 )
 
 func TestLoadExampleConfig(t *testing.T) {
-	cfgPath := filepath.Join("..", "..", "configs", "gateway.example.yaml")
-	cfg, err := LoadConfigFile(cfgPath)
-	if err != nil {
-		t.Fatalf("LoadConfigFile(%s) failed: %v", cfgPath, err)
-	}
-	if cfg.Mode != ModeStrict {
-		t.Fatalf("expected mode=strict, got %q", cfg.Mode)
-	}
-	if cfg.Network.GatewayIPv4 != "192.168.1.53" {
-		t.Fatalf("unexpected gateway_ipv4: %q", cfg.Network.GatewayIPv4)
-	}
-	if len(cfg.Clients) == 0 || len(cfg.Domains) == 0 {
-		t.Fatalf("expected example clients and domains to be populated")
+	for _, rel := range []string{
+		filepath.Join("..", "..", "configs", "gateway.example.yaml"),
+		filepath.Join("..", "..", "deployments", "docker", "gateway.minimal.yaml"),
+	} {
+		cfg, err := LoadConfigFile(rel)
+		if err != nil {
+			t.Fatalf("LoadConfigFile(%s) failed: %v", rel, err)
+		}
+		if cfg.Mode != ModeStrict {
+			t.Fatalf("%s: expected mode=strict, got %q", rel, cfg.Mode)
+		}
+		if cfg.Network.GatewayIPv4 != "192.168.1.53" {
+			t.Fatalf("%s: unexpected gateway_ipv4: %q", rel, cfg.Network.GatewayIPv4)
+		}
+		if len(cfg.Clients) == 0 || len(cfg.Domains) == 0 {
+			t.Fatalf("%s: expected clients and domains to be populated", rel)
+		}
 	}
 }
 

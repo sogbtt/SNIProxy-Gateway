@@ -1,22 +1,40 @@
-FROM --platform=${TARGETPLATFORM:-linux/amd64} golang:1.26-alpine
-LABEL maintainer="Ali Mosajjal <hi@n0p.me>"
+FROM --platform=${BUILDPLATFORM:-linux/amd64} golang:1.27-alpine AS builder
+LABEL maintainer="SNIProxy-Gateway"
 
-ARG TARGETPLATFORM
-ARG BUILDPLATFORM
-ARG TARGETOS
-ARG TARGETARCH
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=v0.1.0-test
+ARG COMMIT=unknown
+# Go 1.27+ 已默认内置 goroutineleakprofile 与 jsonv2，勿设置 GOEXPERIMENT=goroutineleakprofile；
+# 如需回退到 golang:1.26-alpine，可通过 --build-arg GOEXPERIMENT=goroutineleakprofile,jsonv2 开启。
+ARG GOEXPERIMENT=""
 
-RUN apk add --no-cache git
-RUN mkdir /app
-ADD . /app/
-WORKDIR /app/cmd/sniproxy
-ENV CGO_ENABLED=0
-# opt-in Go 1.26 experiments: runtime goroutine leak profile, and the v2
-# encoding/json implementation. Both become the default in Go 1.27.
-ENV GOEXPERIMENT=goroutineleakprofile,jsonv2
-RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} GOFLAGS=-buildvcs=false go build -ldflags "-s -w -X main.version=$(git describe --tags) -X main.commit=$(git rev-parse HEAD)" -o sniproxy .
-CMD ["/app/cmd/sniproxy/sniproxy"]
+RUN apk add --no-cache git ca-certificates tzdata
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+
+RUN mkdir -p /out/etc/sniproxy-gateway /out/var/log/sniproxy-gateway /out/tmp \
+    && chmod 1777 /out/tmp
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} GOEXPERIMENT=${GOEXPERIMENT} GOFLAGS=-buildvcs=false \
+    go build -trimpath \
+    -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" \
+    -o /out/sniproxy ./cmd/sniproxy
 
 FROM scratch
-COPY --from=0 /app/cmd/sniproxy/sniproxy /sniproxy
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo
+COPY --from=builder /out/etc/sniproxy-gateway /etc/sniproxy-gateway
+COPY --from=builder /out/var/log/sniproxy-gateway /var/log/sniproxy-gateway
+COPY --from=builder /out/tmp /tmp
+COPY --from=builder /out/sniproxy /sniproxy
+
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    NO_COLOR=true
+
+EXPOSE 53/udp 53/tcp 80/tcp 443/tcp
+
 ENTRYPOINT ["/sniproxy"]
+CMD ["--strict-gateway", "--gateway-config", "/etc/sniproxy-gateway/gateway.yaml"]
