@@ -164,7 +164,7 @@ func (s *Stats) RecordReload(err error) {
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
 	if err != nil {
-		s.lastReloadError = err.Error()
+		s.lastReloadError = RedactString(err.Error())
 		return
 	}
 	s.reloadCount.Add(1)

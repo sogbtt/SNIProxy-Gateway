@@ -183,11 +183,16 @@ func (g *Gateway) PendingRestartConfig() *Config {
 	return g.pendingRestartCfg.Clone()
 }
 
-// ExportConfigYAML 导出当前生效配置的 YAML（用于第三阶段备份与审计，不含管理员凭据）。
+// ExportConfigYAML 导出当前生效配置的脱敏 YAML（自动隐藏 SOCKS5 密码与上游 DNS URL 凭据，且不含管理员密码哈希）。
 func (g *Gateway) ExportConfigYAML() ([]byte, error) {
 	cur := g.Config()
 	if cur == nil {
 		return nil, fmt.Errorf("gateway config is not initialized")
 	}
-	return MarshalConfigYAML(cur)
+	// 若存在已落盘待重启配置，导出以待重启配置为基础合并最新热更新字段并脱敏
+	if pending := g.PendingRestartConfig(); pending != nil {
+		CopyHotReloadableFields(pending, cur)
+		cur = pending
+	}
+	return MarshalConfigYAML(RedactConfig(cur))
 }
