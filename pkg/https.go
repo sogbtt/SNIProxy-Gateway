@@ -117,7 +117,7 @@ func handleTLS(c *Config, conn net.Conn, l zerolog.Logger) error {
 	n, err := readClientHello(conn, incoming)
 	if err != nil {
 		if strict {
-			c.GatewayHooks.RecordAccess("https", conn.RemoteAddr(), "", false, "client_hello_read_failed", "", err.Error())
+			c.GatewayHooks.RecordHTTPSPreAuthDeny(conn.RemoteAddr(), "client_hello_read_failed", err.Error())
 		}
 		l.Error().Err(err).Msg("failed to read from connection")
 		return err
@@ -130,35 +130,30 @@ func handleTLS(c *Config, conn net.Conn, l zerolog.Logger) error {
 	sni, err := GetHostname(incoming[:n])
 	if err != nil {
 		if strict {
-			c.GatewayHooks.RecordAccess("https", conn.RemoteAddr(), "", false, "missing_sni", "", err.Error())
+			c.GatewayHooks.RecordHTTPSPreAuthDeny(conn.RemoteAddr(), "missing_sni", err.Error())
 		}
 		l.Error().Err(err).Msg("failed to extract SNI")
 		return err
 	}
 
 	rPort := getPortFromConn(conn) // by default, we'll use the listening port as the destination port
-	var rAddr net.IP
+	var target net.Conn
 
 	if strict {
-		allowed, normSNI, reason := c.GatewayHooks.AuthorizeHTTPS(conn.RemoteAddr(), sni)
+		connCtx, allowed, normSNI, reason := c.GatewayHooks.BeginHTTPSConnection(conn.RemoteAddr(), sni)
 		if !allowed {
 			l.Warn().Str("sni", sni).Str("srcip", conn.RemoteAddr().String()).Str("reason", reason).Msg("strict gateway rejected HTTPS connection")
 			return nil
 		}
-		lookupTarget := c.sniLookupName(normSNI)
-		rAddrTmp, err := c.GatewayHooks.ResolveUpstreamIP(lookupTarget)
+		var dstIPStr string
+		target, dstIPStr, err = c.GatewayHooks.ResolveAndDialHTTPS(connCtx, c.sniLookupName(normSNI), rPort)
 		if err != nil {
-			c.GatewayHooks.RecordAccess("https", conn.RemoteAddr(), normSNI, false, "upstream_dns_failed", "", err.Error())
-			l.Warn().Err(err).Str("sni", normSNI).Msg("failed to resolve domain via gateway upstream DNS")
+			l.Warn().Err(err).Str("sni", normSNI).Str("dstip", dstIPStr).Msg("strict gateway failed to connect HTTPS upstream")
 			return err
 		}
-		if err := c.GatewayHooks.ValidateDestinationIP(conn.RemoteAddr(), "https", normSNI, rAddrTmp); err != nil {
-			l.Warn().Err(err).Str("sni", normSNI).Str("dstip", rAddrTmp.String()).Msg("strict gateway blocked destination IP")
-			return nil
-		}
-		rAddr = rAddrTmp.AsSlice()
-		c.GatewayHooks.RecordAccess("https", conn.RemoteAddr(), normSNI, true, "allowed", rAddr.String(), "")
+		l.Debug().Str("sni", normSNI).Str("srcip", conn.RemoteAddr().String()).Str("dstip", dstIPStr).Msg("connection request accepted")
 	} else {
+		var rAddr net.IP
 		if !isValidFQDN(sni) {
 			l.Warn().Msgf("Invalid SNI: %s", sni)
 			return nil
@@ -198,37 +193,30 @@ func handleTLS(c *Config, conn net.Conn, l zerolog.Logger) error {
 			}
 			rAddr = rAddrTmp.AsSlice()
 		}
-	}
 
-	l.Debug().Str("sni", sni).Str("srcip", conn.RemoteAddr().String()).Str("dstip", rAddr.String()).Msg("connection request accepted")
-	var target net.Conn
-	// if the proxy is not set, or the destination IP is localhost, we'll use the OS's TCP stack and won't go through the SOCKS5 proxy
-	if c.Dialer == proxy.Direct || rAddr.IsLoopback() {
-		// with the manipulation of the source address, we can set the outbound interface
-		var localTCPAddr *net.TCPAddr
-		if srcIP := c.pickSrcAddr(c.PreferredVersion); srcIP != nil {
-			localTCPAddr = &net.TCPAddr{IP: srcIP, Port: 0}
-		}
-		dialer := net.Dialer{
-			Timeout:   upstreamDialTimeout,
-			LocalAddr: localTCPAddr,
-		}
-		target, err = dialer.Dial("tcp", net.JoinHostPort(rAddr.String(), strconv.Itoa(rPort)))
-		if err != nil {
-			if strict {
-				c.GatewayHooks.RecordAccess("https", conn.RemoteAddr(), sni, false, "upstream_connect_failed", rAddr.String(), err.Error())
+		l.Debug().Str("sni", sni).Str("srcip", conn.RemoteAddr().String()).Str("dstip", rAddr.String()).Msg("connection request accepted")
+		// if the proxy is not set, or the destination IP is localhost, we'll use the OS's TCP stack and won't go through the SOCKS5 proxy
+		if c.Dialer == proxy.Direct || rAddr.IsLoopback() {
+			// with the manipulation of the source address, we can set the outbound interface
+			var localTCPAddr *net.TCPAddr
+			if srcIP := c.pickSrcAddr(c.PreferredVersion); srcIP != nil {
+				localTCPAddr = &net.TCPAddr{IP: srcIP, Port: 0}
 			}
-			l.Info().Msgf("could not connect to target with error: %s", err)
-			return err
-		}
-	} else {
-		target, err = c.Dialer.Dial("tcp", net.JoinHostPort(rAddr.String(), strconv.Itoa(rPort)))
-		if err != nil {
-			if strict {
-				c.GatewayHooks.RecordAccess("https", conn.RemoteAddr(), sni, false, "upstream_connect_failed", rAddr.String(), err.Error())
+			dialer := net.Dialer{
+				Timeout:   upstreamDialTimeout,
+				LocalAddr: localTCPAddr,
 			}
-			l.Info().Msgf("could not connect to target with error: %s", err)
-			return err
+			target, err = dialer.Dial("tcp", net.JoinHostPort(rAddr.String(), strconv.Itoa(rPort)))
+			if err != nil {
+				l.Info().Msgf("could not connect to target with error: %s", err)
+				return err
+			}
+		} else {
+			target, err = c.Dialer.Dial("tcp", net.JoinHostPort(rAddr.String(), strconv.Itoa(rPort)))
+			if err != nil {
+				l.Info().Msgf("could not connect to target with error: %s", err)
+				return err
+			}
 		}
 	}
 	defer func() { _ = target.Close() }()

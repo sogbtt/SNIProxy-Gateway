@@ -3,13 +3,16 @@ package sniproxy
 import (
 	"context"
 	"net"
-	"net/netip"
+	"net/http"
 
 	"github.com/miekg/dns"
 )
 
 // GatewayHooks 定义严格白名单隔离网关与原版核心之间的低侵入扩展接口。
 // 当 Config.GatewayHooks 为 nil 时，sniproxy 完全保持上游原版行为不变。
+//
+// 同一条请求或连接在 Begin* 阶段绑定单一不可变 RuntimeState 快照并存入 context，
+// 后续解析、目标 IP 校验、拨号与完成统计全部复用该同版本快照，杜绝热更新期间混用新旧配置。
 type GatewayHooks interface {
 	// StrictMode 返回是否启用严格白名单隔离模式。
 	StrictMode() bool
@@ -18,49 +21,32 @@ type GatewayHooks interface {
 	// 禁止未命中白名单的查询转发至任何上游 DNS。
 	HandleDNS(srcAddr net.Addr, q dns.Question) (answers []dns.RR, rcode int)
 
-	// AuthorizeHTTP 对 HTTP 代理请求执行来源客户端与 Host 域名二次校验。
-	AuthorizeHTTP(srcAddr net.Addr, hostHeader string) (allowed bool, normalizedHost string, reason string)
+	// BeginHTTPRequest 在 HTTP 请求入口加载单一快照并执行来源 IP 与 Host 二次校验。
+	// 若允许，返回绑定该快照与追踪元数据的 reqCtx；若拒绝，已记录拒绝统计与日志。
+	BeginHTTPRequest(ctx context.Context, srcAddr net.Addr, hostHeader string) (reqCtx context.Context, allowed bool, normalizedHost string, reason string)
 
-	// DialHTTPUpstream 在严格模式下接管 HTTP 上游连接建立：
-	// 强制通过网关独立上游 DNS 解析并对解析结果进行非公网地址拦截后拨号。
-	DialHTTPUpstream(ctx context.Context, network, addr string, srcAddr net.Addr, hostHeader string) (net.Conn, error)
+	// RoundTripHTTP 使用 reqCtx 绑定的同版本 RuntimeState 专属 HTTP Transport 执行转发，
+	// 确保不同配置版本之间绝不复用旧版本的 Keep-Alive 连接池，且始终使用同版本上游 DNS/SOCKS5/策略。
+	RoundTripHTTP(reqCtx context.Context, req *http.Request) (*http.Response, error)
 
-	// AuthorizeHTTPS 对 HTTPS/TLS 代理连接执行来源客户端与 SNI 二次校验。
-	AuthorizeHTTPS(srcAddr net.Addr, sni string) (allowed bool, normalizedSNI string, reason string)
+	// DialHTTPUpstream 在严格模式下接管 HTTP 出站拨号：
+	// 使用 reqCtx 绑定的同版本上游 DNS 解析、校验非公网目标并经同版本 Dialer 建连。
+	DialHTTPUpstream(ctx context.Context, network, addr string) (net.Conn, error)
 
-	// ResolveUpstreamIP 使用网关独立且支持热更新的上游 DNS 解析目标域名。
-	ResolveUpstreamIP(domain string) (netip.Addr, error)
+	// CompleteHTTPRequest 在单次 HTTP RoundTrip 结束时（含 Keep-Alive 复用场景）精确完成一次请求统计与日志。
+	CompleteHTTPRequest(ctx context.Context, err error)
 
-	// ValidateDestinationIP 校验上游解析出的目标 IP 是否允许访问（拦截本机、私网及网关自身地址）。
-	ValidateDestinationIP(srcAddr net.Addr, proto, domain string, dstIP netip.Addr) error
+	// RecordHTTPSPreAuthDeny 记录 HTTPS 握手前阶段的策略拒绝（例如 ClientHello 读取失败、缺少 SNI）。
+	RecordHTTPSPreAuthDeny(srcAddr net.Addr, reason string, detail string)
 
-	// RecordAccess 记录协议层的放行或拒绝审计日志。
-	RecordAccess(proto string, srcAddr net.Addr, domain string, allowed bool, reason string, targetIP string, detail string)
+	// BeginHTTPSConnection 在提取 SNI 后加载单一快照并执行来源 IP 与 SNI 二次校验。
+	// 若允许，返回绑定该快照的 connCtx；若拒绝，已记录拒绝统计与日志。
+	BeginHTTPSConnection(srcAddr net.Addr, sni string) (connCtx context.Context, allowed bool, normalizedSNI string, reason string)
+
+	// ResolveAndDialHTTPS 使用 connCtx 绑定的同版本快照完成上游解析、非公网目标拦截与出站拨号，
+	// 并在最终结果确定时记录恰好一次连接统计与审计日志。
+	ResolveAndDialHTTPS(connCtx context.Context, lookupDomain string, port int) (conn net.Conn, targetIP string, err error)
 
 	// TrackConnection 跟踪当前活动连接数，返回的 release 函数在连接结束时调用。
 	TrackConnection(proto string) (release func())
-}
-
-type gatewayHTTPContextKey struct{}
-
-type gatewayHTTPRequestMeta struct {
-	srcAddr    net.Addr
-	hostHeader string
-}
-
-func withGatewayHTTPMeta(ctx context.Context, srcAddr net.Addr, hostHeader string) context.Context {
-	return context.WithValue(ctx, gatewayHTTPContextKey{}, gatewayHTTPRequestMeta{
-		srcAddr:    srcAddr,
-		hostHeader: hostHeader,
-	})
-}
-
-func gatewayHTTPMetaFromContext(ctx context.Context) (net.Addr, string) {
-	if ctx == nil {
-		return nil, ""
-	}
-	if meta, ok := ctx.Value(gatewayHTTPContextKey{}).(gatewayHTTPRequestMeta); ok {
-		return meta.srcAddr, meta.hostHeader
-	}
-	return nil, ""
 }

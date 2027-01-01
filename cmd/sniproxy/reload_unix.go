@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/signal"
 	"syscall"
@@ -24,7 +25,14 @@ func startReloadSignalWatcher(ctx context.Context, gw *gateway.Gateway, l zerolo
 			case <-sighup:
 				l.Info().Msg("received SIGHUP, reloading strict gateway configuration atomically...")
 				if err := gw.ReloadFromFile(); err != nil {
-					l.Error().Err(err).Msg("strict gateway reload failed; previous active policy preserved")
+					var restartErr *gateway.RestartRequiredError
+					if errors.As(err, &restartErr) {
+						l.Warn().
+							Strs("restart_required_fields", restartErr.Fields).
+							Msg("reload rejected because restart-required fields changed; previous active snapshot preserved")
+					} else {
+						l.Error().Err(err).Msg("strict gateway reload failed; previous active policy preserved")
+					}
 				} else {
 					st := gw.StatsSnapshot()
 					l.Info().

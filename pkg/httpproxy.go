@@ -55,8 +55,7 @@ func NewHTTPTransport(c *Config) *http.Transport {
 		IdleConnTimeout:     90 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if c.GatewayHooks != nil && c.GatewayHooks.StrictMode() {
-				srcAddr, hostHeader := gatewayHTTPMetaFromContext(ctx)
-				return c.GatewayHooks.DialHTTPUpstream(ctx, network, addr, srcAddr, hostHeader)
+				return c.GatewayHooks.DialHTTPUpstream(ctx, network, addr)
 			}
 			return c.Dialer.Dial(network, addr)
 		},
@@ -173,8 +172,11 @@ func handle80(c *Config, l zerolog.Logger, transport *http.Transport) http.Handl
 		}
 		srcAddr := &net.TCPAddr{IP: net.ParseIP(strings.Trim(host, "[]"))}
 
+		reqCtx := r.Context()
 		if strict {
-			allowed, _, reason := c.GatewayHooks.AuthorizeHTTP(srcAddr, r.Host)
+			var allowed bool
+			var reason string
+			reqCtx, allowed, _, reason = c.GatewayHooks.BeginHTTPRequest(r.Context(), srcAddr, r.Host)
 			if !allowed {
 				l.Warn().Str("src_ip", remoteAddr).Str("host", r.Host).Str("reason", reason).Msg("strict gateway rejected HTTP request")
 				http.Error(w, "Forbidden", http.StatusForbidden)
@@ -233,17 +235,20 @@ func handle80(c *Config, l zerolog.Logger, transport *http.Transport) http.Handl
 		reqURL.Scheme = "http"
 		reqURL.Host = r.Host
 
-		outReq := r.Clone(r.Context())
-		if strict {
-			outReq = outReq.WithContext(withGatewayHTTPMeta(r.Context(), srcAddr, r.Host))
-		}
+		outReq := r.Clone(reqCtx)
 		outReq.URL = &reqURL
 		outReq.Header = hh
 		outReq.Host = r.Host
 		outReq.RequestURI = ""
 
 		// Forward request to origin server
-		resp, err := transport.RoundTrip(outReq)
+		var resp *http.Response
+		if strict {
+			resp, err = c.GatewayHooks.RoundTripHTTP(reqCtx, outReq)
+			c.GatewayHooks.CompleteHTTPRequest(reqCtx, err)
+		} else {
+			resp, err = transport.RoundTrip(outReq)
+		}
 		if err != nil {
 			l.Error().Err(err).Str("host", r.Host).Msg("failed to forward HTTP request")
 			http.Error(w, "Bad Gateway", http.StatusBadGateway)

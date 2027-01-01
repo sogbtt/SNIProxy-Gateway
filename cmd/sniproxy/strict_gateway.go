@@ -17,7 +17,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rcrowley/go-metrics"
-	"github.com/rs/zerolog"
 )
 
 func resolveStrictMode(strictFlag bool, gatewayConfigFlag string) (bool, string) {
@@ -49,8 +48,6 @@ func runStrictGateway(cfgPath string, prof string) error {
 	}()
 
 	gwCfg := gw.Config()
-	applyLogLevel(gwCfg.Logging.Level)
-
 	proxyCfg := gw.SNIProxyConfig()
 
 	// 校验配置完整性（严格模式绝不探测公网 IP，直接使用配置中的局域网网关 IP）
@@ -145,19 +142,4 @@ func runStrictGateway(cfgPath string, prof string) error {
 	time.Sleep(1 * time.Second)
 	logger.Info().Msg("strict gateway shutdown complete")
 	return nil
-}
-
-func applyLogLevel(level string) {
-	switch strings.ToLower(strings.TrimSpace(level)) {
-	case "debug":
-		zerolog.SetGlobalLevel(zerolog.DebugLevel)
-	case "info":
-		zerolog.SetGlobalLevel(zerolog.InfoLevel)
-	case "warn":
-		zerolog.SetGlobalLevel(zerolog.WarnLevel)
-	case "error":
-		zerolog.SetGlobalLevel(zerolog.ErrorLevel)
-	default:
-		zerolog.SetGlobalLevel(zerolog.InfoLevel)
-	}
 }
