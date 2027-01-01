@@ -7,12 +7,24 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/mosajjal/sniproxy/v2/internal/policy"
 	"gopkg.in/yaml.v3"
 )
+
+// RestartRequiredError 表示热更新包含必须重启服务才能生效的字段。
+// 严格模式绝不允许出现“配置对外显示已生效，底层仍沿用旧监听/旧资源”的假热更新状态。
+type RestartRequiredError struct {
+	Fields []string
+}
+
+func (e *RestartRequiredError) Error() string {
+	return fmt.Sprintf("hot reload rejected: fields require gateway restart to take effect: %s", strings.Join(e.Fields, ", "))
+}
 
 const (
 	ModeStrict = "strict"
@@ -234,6 +246,28 @@ func (c *Config) Validate() error {
 		if err != nil || u.Scheme != "socks5" || u.Host == "" {
 			return fmt.Errorf("invalid network.upstream_socks5 %q (expected socks5://host:port)", c.Network.UpstreamSOCKS5)
 		}
+		host, portStr, err := net.SplitHostPort(u.Host)
+		if err != nil || strings.TrimSpace(host) == "" {
+			return fmt.Errorf("invalid network.upstream_socks5 %q: explicit host:port is required", c.Network.UpstreamSOCKS5)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("invalid network.upstream_socks5 port %q", portStr)
+		}
+	}
+
+	// 严格校验上游 DNS 经 SOCKS5 代理的组合，禁止静默降级为直连。
+	if c.Network.UpstreamDNSOverSOCKS5 {
+		if strings.TrimSpace(c.Network.UpstreamSOCKS5) == "" {
+			return errors.New("network.upstream_dns_over_socks5=true requires network.upstream_socks5 to be configured (direct fallback is forbidden)")
+		}
+		switch parsedDNS.Scheme {
+		case "tcp", "tcp6", "tls", "tls6", "tcp-tls", "tcp-tls6", "https":
+		case "udp", "udp6", "quic":
+			return fmt.Errorf("network.upstream_dns scheme %q is not supported when network.upstream_dns_over_socks5=true (use tcp/tcp6/tls/tcp-tls/https to avoid silent direct fallback or UDP associate failure)", parsedDNS.Scheme)
+		default:
+			return fmt.Errorf("unsupported network.upstream_dns scheme %q over SOCKS5", parsedDNS.Scheme)
+		}
 	}
 
 	switch c.DNS.RejectRcode {
@@ -275,6 +309,55 @@ func (c *Config) ToPreferredVersion() string {
 	default:
 		return "any"
 	}
+}
+
+// DetectRestartRequiredChanges 对比当前运行配置与目标配置，返回所有必须重启服务才能生效的变更字段。
+//
+// 字段分类约定：
+//   - 支持原子热更新（Hot-Reloadable）：
+//     domains, clients, network.gateway_ipv4, network.gateway_ipv6, network.ip_mode,
+//     network.upstream_dns, network.upstream_socks5, network.upstream_dns_over_socks5,
+//     dns.reject_rcode, dns.answer_ttl, dns.suppress_quic_dns,
+//     logging.level, logging.retention_days
+//   - 必须重启生效（Restart-Required，热更新时严格拒绝并保留旧快照）：
+//     network.bind_dns_udp, network.bind_dns_tcp,
+//     network.bind_http, network.bind_http_additional,
+//     network.bind_https, network.bind_https_additional,
+//     network.outbound_interface, network.bind_prometheus, network.bind_pprof,
+//     logging.access_log_file, logging.max_entries, logging.max_file_mb
+func DetectRestartRequiredChanges(current, next *Config) []string {
+	if current == nil || next == nil {
+		return nil
+	}
+	var changed []string
+	checkStr := func(name, a, b string) {
+		if strings.TrimSpace(a) != strings.TrimSpace(b) {
+			changed = append(changed, name)
+		}
+	}
+	checkInt := func(name string, a, b int) {
+		if a != b {
+			changed = append(changed, name)
+		}
+	}
+
+	checkStr("network.bind_dns_udp", current.Network.BindDNSUDP, next.Network.BindDNSUDP)
+	checkStr("network.bind_dns_tcp", current.Network.BindDNSTCP, next.Network.BindDNSTCP)
+	checkStr("network.bind_http", current.Network.BindHTTP, next.Network.BindHTTP)
+	if !slices.Equal(current.Network.BindHTTPAdditional, next.Network.BindHTTPAdditional) {
+		changed = append(changed, "network.bind_http_additional")
+	}
+	checkStr("network.bind_https", current.Network.BindHTTPS, next.Network.BindHTTPS)
+	if !slices.Equal(current.Network.BindHTTPSAdditional, next.Network.BindHTTPSAdditional) {
+		changed = append(changed, "network.bind_https_additional")
+	}
+	checkStr("network.outbound_interface", current.Network.OutboundInterface, next.Network.OutboundInterface)
+	checkStr("network.bind_prometheus", current.Network.BindPrometheus, next.Network.BindPrometheus)
+	checkStr("network.bind_pprof", current.Network.BindPprof, next.Network.BindPprof)
+	checkStr("logging.access_log_file", current.Logging.AccessLogFile, next.Logging.AccessLogFile)
+	checkInt("logging.max_entries", current.Logging.MaxEntries, next.Logging.MaxEntries)
+	checkInt("logging.max_file_mb", current.Logging.MaxFileMB, next.Logging.MaxFileMB)
+	return changed
 }
 
 // Clone 深拷贝配置对象，避免外部切片修改影响运行态。

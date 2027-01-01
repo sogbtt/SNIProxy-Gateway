@@ -2,9 +2,13 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"net/http/httptrace"
 	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,14 +21,74 @@ import (
 	sniproxy "github.com/mosajjal/sniproxy/v2/pkg"
 	"github.com/rcrowley/go-metrics"
 	"github.com/rs/zerolog"
+	"github.com/txthinking/socks5"
 	"golang.org/x/net/proxy"
 )
 
-// upstreamResolverHolder 包装可原子替换的上游 DNS 解析器与偏好版本。
-type upstreamResolverHolder struct {
-	uri              string
-	dnsClient        sniproxy.DNSClient
-	preferredVersion string
+// RuntimeState 是单一不可变运行时快照，将配置、策略快照、独立上游 DNS 客户端与出站拨号器
+// 绑定在同一个版本号下，通过单一 atomic.Pointer 原子切换，确保同一条请求绝不混用新旧配置。
+type RuntimeState struct {
+	Version          uint64
+	LoadedAt         time.Time
+	Config           *Config
+	Policy           *policy.Snapshot
+	UpstreamURI      string
+	UpstreamClient   sniproxy.DNSClient
+	PreferredVersion string
+	Dialer           proxy.Dialer
+	UseSOCKS5        bool
+}
+
+type httpReqContextKey struct{}
+
+type httpRequestState struct {
+	runtime        *RuntimeState
+	srcAddr        net.Addr
+	clientIPStr    string
+	hostHeader     string
+	normalizedHost string
+
+	mu             sync.Mutex
+	targetIP       string
+	reusedConn     bool
+	policyBlocked  bool
+	failureReason  policy.Reason
+	failureDetail  string
+}
+
+func (s *httpRequestState) setDialResult(targetIP string, policyBlocked bool, reason policy.Reason, detail string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if targetIP != "" {
+		s.targetIP = targetIP
+	}
+	s.policyBlocked = policyBlocked
+	s.failureReason = reason
+	s.failureDetail = detail
+}
+
+func (s *httpRequestState) setReusedRemote(targetIP string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reusedConn = true
+	if s.targetIP == "" && targetIP != "" {
+		s.targetIP = targetIP
+	}
+}
+
+func (s *httpRequestState) snapshot() (targetIP string, reused bool, policyBlocked bool, reason policy.Reason, detail string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.targetIP, s.reusedConn, s.policyBlocked, s.failureReason, s.failureDetail
+}
+
+type httpsConnContextKey struct{}
+
+type httpsConnectionState struct {
+	runtime       *RuntimeState
+	srcAddr       net.Addr
+	clientIPStr   string
+	normalizedSNI string
 }
 
 // Option 用于自定义 Gateway 初始化（例如注入日志器、本地测试用自定义上游解析器或 Dialer）。
@@ -37,7 +101,7 @@ func WithLogger(l zerolog.Logger) Option {
 	}
 }
 
-// WithUpstreamResolverOverride 覆盖上游 DNS 解析器构建器（主要用于可控本地测试）。
+// WithUpstreamResolverOverride 覆盖上游 DNS 解析器（主要用于可控本地测试）。
 func WithUpstreamResolverOverride(r rdns.Resolver) Option {
 	return func(g *Gateway) {
 		g.overrideResolver = r
@@ -66,8 +130,7 @@ type Gateway struct {
 	policyEngine     *policy.Engine
 	logStore         *logging.Store
 	stats            *Stats
-	config           atomic.Pointer[Config]
-	upstream         atomic.Pointer[upstreamResolverHolder]
+	state            atomic.Pointer[RuntimeState]
 	proxyCfg         *sniproxy.Config
 	selfIPs          []netip.Addr
 	overrideResolver rdns.Resolver
@@ -121,7 +184,7 @@ func New(cfg *Config, opts ...Option) (*Gateway, error) {
 	}
 	g.logStore = logStore
 
-	// 收集出站接口地址（如配置）与本机网关地址
+	// 收集出站接口地址（如配置）并构造底层监听配置
 	baseCfg, selfIPs, err := g.buildBaseSNIProxyConfig(cfgCopy)
 	if err != nil {
 		_ = logStore.Close()
@@ -130,22 +193,18 @@ func New(cfg *Config, opts ...Option) (*Gateway, error) {
 	g.proxyCfg = baseCfg
 	g.selfIPs = selfIPs
 
-	// 构建独立上游 DNS 客户端
-	holder, err := g.buildUpstreamHolder(cfgCopy, baseCfg)
+	// 构建初始统一不可变 RuntimeState（策略 + 配置 + 独立上游 DNS + 严格 Dialer 同版本同步初始化）
+	initialState, err := g.compileRuntimeState(cfgCopy, baseCfg)
 	if err != nil {
 		_ = logStore.Close()
 		return nil, err
 	}
 
-	// 同步编译并应用策略快照（必须在监听对外开放之前完成）
-	if err := g.policyEngine.Apply(cfgCopy.ToPolicyConfig(selfIPs)); err != nil {
-		_ = logStore.Close()
-		return nil, fmt.Errorf("failed to compile initial policy snapshot: %w", err)
-	}
-
-	g.config.Store(cfgCopy)
-	g.upstream.Store(holder)
-	baseCfg.DNSClient = holder.dnsClient
+	// 单一原子写入，并在对外监听之前完成同步生效
+	g.policyEngine.StoreSnapshot(initialState.Policy)
+	g.state.Store(initialState)
+	baseCfg.DNSClient = initialState.UpstreamClient
+	baseCfg.Dialer = initialState.Dialer
 	baseCfg.GatewayHooks = g
 
 	return g, nil
@@ -196,14 +255,6 @@ func (g *Gateway) buildBaseSNIProxyConfig(cfg *Config) (*sniproxy.Config, []neti
 		}
 	}
 
-	if g.overrideDialer != nil {
-		c.Dialer = g.overrideDialer
-	} else {
-		if err := c.SetDialer(g.logger); err != nil {
-			return nil, nil, fmt.Errorf("failed to setup dialer: %w", err)
-		}
-	}
-
 	if c.BindHTTP != "" {
 		if err := c.SetBindHTTPListeners(g.logger); err != nil {
 			return nil, nil, fmt.Errorf("failed to setup HTTP listeners: %w", err)
@@ -217,27 +268,76 @@ func (g *Gateway) buildBaseSNIProxyConfig(cfg *Config) (*sniproxy.Config, []neti
 	return c, selfIPs, nil
 }
 
-func (g *Gateway) buildUpstreamHolder(cfg *Config, baseCfg *sniproxy.Config) (*upstreamResolverHolder, error) {
-	if g.overrideResolver != nil {
-		return &upstreamResolverHolder{
-			uri:              cfg.Network.UpstreamDNS,
-			dnsClient:        sniproxy.DNSClient{Resolver: g.overrideResolver, C: baseCfg},
-			preferredVersion: cfg.ToPreferredVersion(),
-		}, nil
+// buildStrictDialer 构造出站 TCP 拨号器。
+// 严格禁止原版 SetDialer 中的空指针崩溃与静默回退直连：配置了 upstream_socks5 时必须初始化成功，否则报错。
+func (g *Gateway) buildStrictDialer(cfg *Config) (proxy.Dialer, bool, error) {
+	if g.overrideDialer != nil {
+		return g.overrideDialer, strings.TrimSpace(cfg.Network.UpstreamSOCKS5) != "", nil
 	}
+	raw := strings.TrimSpace(cfg.Network.UpstreamSOCKS5)
+	if raw == "" {
+		return proxy.Direct, false, nil
+	}
+	uri, err := url.Parse(raw)
+	if err != nil || uri.Scheme != "socks5" || uri.Host == "" {
+		return nil, true, fmt.Errorf("invalid strict upstream_socks5 %q", raw)
+	}
+	var user, pass string
+	if uri.User != nil {
+		user = uri.User.Username()
+		pass, _ = uri.User.Password()
+	}
+	client, err := socks5.NewClient(uri.Host, user, pass, sniproxy.SOCKS5TCPTimeout, sniproxy.SOCKS5UDPTimeout)
+	if err != nil {
+		return nil, true, fmt.Errorf("failed to initialize SOCKS5 dialer %q (direct fallback is forbidden): %w", raw, err)
+	}
+	return client, true, nil
+}
 
+// buildStrictUpstreamDNS 构造独立上游 DNS 客户端。
+// 若启用了 upstream_dns_over_socks5，失败时直接返回错误，绝不静默降级为直连 DNS。
+func (g *Gateway) buildStrictUpstreamDNS(cfg *Config, baseCfg *sniproxy.Config) (sniproxy.DNSClient, error) {
+	if g.overrideResolver != nil {
+		return sniproxy.DNSClient{Resolver: g.overrideResolver, C: baseCfg}, nil
+	}
 	var dnsProxy string
-	if cfg.Network.UpstreamSOCKS5 != "" && cfg.Network.UpstreamDNSOverSOCKS5 {
-		dnsProxy = cfg.Network.UpstreamSOCKS5
+	if cfg.Network.UpstreamDNSOverSOCKS5 {
+		dnsProxy = strings.TrimSpace(cfg.Network.UpstreamSOCKS5)
+		if dnsProxy == "" {
+			return sniproxy.DNSClient{}, errors.New("upstream_dns_over_socks5=true requires upstream_socks5")
+		}
 	}
 	client, err := sniproxy.NewDNSClient(baseCfg, cfg.Network.UpstreamDNS, false, dnsProxy)
 	if err != nil {
-		return nil, fmt.Errorf("failed to initialize independent upstream DNS client %q: %w", cfg.Network.UpstreamDNS, err)
+		return sniproxy.DNSClient{}, fmt.Errorf("failed to initialize independent upstream DNS client %q (proxy=%t, direct fallback forbidden): %w",
+			cfg.Network.UpstreamDNS, cfg.Network.UpstreamDNSOverSOCKS5, err)
 	}
-	return &upstreamResolverHolder{
-		uri:              cfg.Network.UpstreamDNS,
-		dnsClient:        *client,
-		preferredVersion: cfg.ToPreferredVersion(),
+	return *client, nil
+}
+
+func (g *Gateway) compileRuntimeState(cfg *Config, baseCfg *sniproxy.Config) (*RuntimeState, error) {
+	dialer, useSOCKS5, err := g.buildStrictDialer(cfg)
+	if err != nil {
+		return nil, err
+	}
+	dnsClient, err := g.buildStrictUpstreamDNS(cfg, baseCfg)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := g.policyEngine.CompileNextSnapshot(cfg.ToPolicyConfig(g.selfIPs))
+	if err != nil {
+		return nil, fmt.Errorf("failed to compile policy snapshot: %w", err)
+	}
+	return &RuntimeState{
+		Version:          snap.Version(),
+		LoadedAt:         time.Now().UTC(),
+		Config:           cfg.Clone(),
+		Policy:           snap,
+		UpstreamURI:      cfg.Network.UpstreamDNS,
+		UpstreamClient:   dnsClient,
+		PreferredVersion: cfg.ToPreferredVersion(),
+		Dialer:           dialer,
+		UseSOCKS5:        useSOCKS5,
 	}, nil
 }
 
@@ -246,13 +346,18 @@ func (g *Gateway) SNIProxyConfig() *sniproxy.Config {
 	return g.proxyCfg
 }
 
+// RuntimeSnapshot 返回当前单一不可变 RuntimeState 指针。
+func (g *Gateway) RuntimeSnapshot() *RuntimeState {
+	return g.state.Load()
+}
+
 // Config 返回当前生效配置的深拷贝。
 func (g *Gateway) Config() *Config {
-	cur := g.config.Load()
-	if cur == nil {
+	st := g.state.Load()
+	if st == nil || st.Config == nil {
 		return nil
 	}
-	return cur.Clone()
+	return st.Config.Clone()
 }
 
 // PolicyEngine 返回共享的严格白名单策略引擎。
@@ -267,12 +372,16 @@ func (g *Gateway) LogStore() *logging.Store {
 
 // StatsSnapshot 返回实时运行统计与活动连接快照。
 func (g *Gateway) StatsSnapshot() StatsSnapshot {
-	pStats := g.policyEngine.Stats()
-	return g.stats.Snapshot(
-		pStats.Version,
-		pStats.EnabledExactCount+pStats.EnabledWildcardCount,
-		pStats.EnabledClientCount,
-	)
+	st := g.state.Load()
+	var ver uint64
+	var domains, clients int
+	if st != nil && st.Policy != nil {
+		ps := st.Policy.Stats()
+		ver = ps.Version
+		domains = ps.EnabledExactCount + ps.EnabledWildcardCount
+		clients = ps.EnabledClientCount
+	}
+	return g.stats.Snapshot(ver, domains, clients)
 }
 
 // Close 释放日志等资源。
@@ -284,7 +393,7 @@ func (g *Gateway) Close() error {
 }
 
 // ReloadFromFile 从绑定的配置文件原子热重载策略与上游 DNS。
-// 若文件缺失、解析失败或校验失败，严格保留原有配置与策略，绝不放宽或清空权限。
+// 若文件缺失、解析失败、校验失败或包含必须重启的字段，严格保留原有快照不变。
 func (g *Gateway) ReloadFromFile() error {
 	if g.configPath == "" {
 		return fmt.Errorf("gateway has no config file path bound")
@@ -297,8 +406,10 @@ func (g *Gateway) ReloadFromFile() error {
 	return g.ApplyConfig(newCfg)
 }
 
-// ApplyConfig 原子热更新运行配置（域名白名单、客户端白名单、上游 DNS、IP 模式、DNS 拒答码等）。
-// 任何校验或上游初始化失败均直接返回错误，保持原配置与策略完全不变。
+// ApplyConfig 原子热更新运行配置（使用单一 RuntimeState 指针完成一次性提交）。
+// 1. 若变更了必须重启才能生效的字段（如监听地址、网卡、日志文件路径/上限），直接拒绝热更新并返回 *RestartRequiredError；
+// 2. 若任何校验、SOCKS5 或上游 DNS 初始化失败，返回错误并保持原有完整快照不变；
+// 3. 全部编译成功后，单次原子切换 g.state，确保并发请求绝不混用新旧配置。
 func (g *Gateway) ApplyConfig(newCfg *Config) error {
 	if newCfg == nil {
 		err := fmt.Errorf("cannot apply nil gateway config")
@@ -316,19 +427,23 @@ func (g *Gateway) ApplyConfig(newCfg *Config) error {
 		return err
 	}
 
-	holder, err := g.buildUpstreamHolder(cp, g.proxyCfg)
+	if cur := g.state.Load(); cur != nil && cur.Config != nil {
+		if restartFields := DetectRestartRequiredChanges(cur.Config, cp); len(restartFields) > 0 {
+			err := &RestartRequiredError{Fields: restartFields}
+			g.stats.RecordReload(err)
+			return err
+		}
+	}
+
+	nextState, err := g.compileRuntimeState(cp, g.proxyCfg)
 	if err != nil {
 		g.stats.RecordReload(err)
 		return err
 	}
 
-	if err := g.policyEngine.Apply(cp.ToPolicyConfig(g.selfIPs)); err != nil {
-		g.stats.RecordReload(err)
-		return err
-	}
-
-	g.upstream.Store(holder)
-	g.config.Store(cp)
+	// 单一原子切换 RuntimeState（并同步更新 policyEngine 指向同一不可变快照）
+	g.state.Store(nextState)
+	g.policyEngine.StoreSnapshot(nextState.Policy)
 	if g.logStore != nil {
 		g.logStore.SetRetention(cp.Logging.RetentionDuration())
 	}
@@ -341,24 +456,19 @@ func (g *Gateway) StrictMode() bool {
 	return true
 }
 
-// HandleDNS 实现 sniproxy.GatewayHooks，在本地完成全部严格白名单 DNS 决策。
+// HandleDNS 实现 sniproxy.GatewayHooks，基于单次加载的 RuntimeState 在本地完成全部 DNS 决策。
 // 非白名单域名或未授权客户端一律在本地直接拒答，绝不向上游 DNS 发起任何查询。
 func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
-	cfg := g.config.Load()
+	st := g.state.Load()
 	qTypeStr := dns.TypeToString[q.Qtype]
 	if qTypeStr == "" {
 		qTypeStr = fmt.Sprintf("TYPE%d", q.Qtype)
 	}
 
 	clientIP, err := policy.ExtractClientIP(srcAddr)
-	clientIPStr := ""
-	if err == nil {
-		clientIPStr = clientIP.String()
-	} else if srcAddr != nil {
-		clientIPStr = srcAddr.String()
-	}
+	clientIPStr := formatAddr(srcAddr, clientIP, err)
 
-	if cfg == nil {
+	if st == nil || st.Config == nil || st.Policy == nil {
 		g.stats.IncDNS(false)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol:  "dns",
@@ -371,7 +481,8 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 		return nil, dns.RcodeRefused
 	}
 
-	dec := g.policyEngine.Evaluate(clientIP, q.Name)
+	cfg := st.Config
+	dec := st.Policy.Evaluate(clientIP, q.Name)
 	domainForLog := dec.NormalizedDomain
 	if domainForLog == "" {
 		domainForLog = strings.TrimSuffix(strings.ToLower(q.Name), ".")
@@ -380,7 +491,6 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 	if !dec.Allowed {
 		g.stats.IncDNS(false)
 		rcode := rejectRcodeFromConfig(cfg.DNS.RejectRcode)
-		// 未授权客户端或策略未初始化固定返回 REFUSED，更明确反映访问拒绝。
 		if dec.Reason == policy.ReasonClientNotAllowed ||
 			dec.Reason == policy.ReasonClientEmptyWhitelist ||
 			dec.Reason == policy.ReasonPolicyUninitialized {
@@ -398,7 +508,6 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 		return nil, rcode
 	}
 
-	// 白名单命中后，完全在本地按协议与 IP 模式构造应答，禁止外泄至上游 DNS。
 	ttl := cfg.DNS.EffectiveTTL()
 	switch q.Qtype {
 	case dns.TypeA:
@@ -472,8 +581,6 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 		return []dns.RR{rr}, dns.RcodeSuccess
 
 	case dns.TypeHTTPS, dns.TypeSVCB:
-		// 严格模式下抑制 HTTPS/SVCB 记录（返回空 NODATA），促使客户端回退至标准 TCP 443 TLS，
-		// 避免 QUIC (UDP 443) 或 ECH 配置绕过 SNI 校验。
 		if cfg.DNS.ShouldSuppressQUICDNS() {
 			g.stats.IncDNS(false)
 			g.logStore.Record(logging.AccessEntry{
@@ -490,7 +597,6 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 		fallthrough
 
 	default:
-		// 其他记录类型在严格隔离模式下同样禁止转发至上游，返回空 NODATA 杜绝 DNS 隧道外泄。
 		g.stats.IncDNS(false)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol:  "dns",
@@ -505,10 +611,23 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 	}
 }
 
-// AuthorizeHTTP 实现 sniproxy.GatewayHooks，对 HTTP 请求执行来源 IP 与 Host 域名二次校验。
-func (g *Gateway) AuthorizeHTTP(srcAddr net.Addr, hostHeader string) (bool, string, string) {
+// BeginHTTPRequest 在 HTTP 请求入口绑定单一 RuntimeState 快照并执行来源 IP 与 Host 域名二次校验。
+func (g *Gateway) BeginHTTPRequest(ctx context.Context, srcAddr net.Addr, hostHeader string) (context.Context, bool, string, string) {
+	st := g.state.Load()
 	clientIP, ipErr := policy.ExtractClientIP(srcAddr)
 	clientIPStr := formatAddr(srcAddr, clientIP, ipErr)
+
+	if st == nil || st.Policy == nil {
+		g.stats.IncHTTP(false)
+		g.logStore.Record(logging.AccessEntry{
+			Protocol: "http",
+			ClientIP: clientIPStr,
+			Domain:   hostHeader,
+			Action:   policy.ActionDeny,
+			Reason:   policy.ReasonPolicyUninitialized,
+		})
+		return ctx, false, "", string(policy.ReasonPolicyUninitialized)
+	}
 
 	hostOnly, err := policy.ExtractHostWithoutPort(hostHeader)
 	if err != nil {
@@ -521,10 +640,10 @@ func (g *Gateway) AuthorizeHTTP(srcAddr net.Addr, hostHeader string) (bool, stri
 			Reason:   policy.ReasonMissingHost,
 			Detail:   err.Error(),
 		})
-		return false, "", string(policy.ReasonMissingHost)
+		return ctx, false, "", string(policy.ReasonMissingHost)
 	}
 
-	dec := g.policyEngine.Evaluate(clientIP, hostOnly)
+	dec := st.Policy.Evaluate(clientIP, hostOnly)
 	if !dec.Allowed {
 		g.stats.IncHTTP(false)
 		g.logStore.Record(logging.AccessEntry{
@@ -534,18 +653,43 @@ func (g *Gateway) AuthorizeHTTP(srcAddr net.Addr, hostHeader string) (bool, stri
 			Action:   policy.ActionDeny,
 			Reason:   dec.Reason,
 		})
-		return false, "", string(dec.Reason)
+		return ctx, false, "", string(dec.Reason)
 	}
-	return true, dec.NormalizedDomain, string(policy.ReasonAllowed)
+
+	reqState := &httpRequestState{
+		runtime:        st,
+		srcAddr:        srcAddr,
+		clientIPStr:    clientIPStr,
+		hostHeader:     hostHeader,
+		normalizedHost: dec.NormalizedDomain,
+	}
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			if info.Reused && info.Conn != nil && info.Conn.RemoteAddr() != nil {
+				if ip, err := policy.ExtractClientIP(info.Conn.RemoteAddr()); err == nil {
+					reqState.setReusedRemote(ip.String())
+				}
+			}
+		},
+	}
+	reqCtx := context.WithValue(ctx, httpReqContextKey{}, reqState)
+	reqCtx = httptrace.WithClientTrace(reqCtx, trace)
+	return reqCtx, true, dec.NormalizedDomain, string(policy.ReasonAllowed)
 }
 
-// DialHTTPUpstream 实现 sniproxy.GatewayHooks，接管 HTTP 出站拨号：
-// 1. 仅使用网关配置的独立上游 DNS 解析目标域名（禁止 OS DNS 绕过）；
-// 2. 校验目标 IP 非本机/非私网/非网关自身；
-// 3. 按出站拨号器连接目标真实 IP。
-func (g *Gateway) DialHTTPUpstream(ctx context.Context, network, addr string, srcAddr net.Addr, hostHeader string) (net.Conn, error) {
-	clientIP, ipErr := policy.ExtractClientIP(srcAddr)
-	clientIPStr := formatAddr(srcAddr, clientIP, ipErr)
+// DialHTTPUpstream 使用请求上下文绑定的同版本 RuntimeState 完成独立上游解析、非公网目标拦截与拨号。
+func (g *Gateway) DialHTTPUpstream(ctx context.Context, network, addr string) (net.Conn, error) {
+	reqState, _ := ctx.Value(httpReqContextKey{}).(*httpRequestState)
+	var st *RuntimeState
+	if reqState != nil {
+		st = reqState.runtime
+	}
+	if st == nil {
+		st = g.state.Load()
+	}
+	if st == nil || st.Policy == nil || st.UpstreamClient.Resolver == nil {
+		return nil, errors.New("strict gateway runtime state is not initialized")
+	}
 
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -555,71 +699,123 @@ func (g *Gateway) DialHTTPUpstream(ctx context.Context, network, addr string, sr
 
 	normDomain, err := policy.NormalizeDomain(host)
 	if err != nil {
-		g.stats.IncHTTP(false)
-		g.logStore.Record(logging.AccessEntry{
-			Protocol: "http",
-			ClientIP: clientIPStr,
-			Domain:   host,
-			Action:   policy.ActionDeny,
-			Reason:   policy.ReasonInvalidDomain,
-			Detail:   err.Error(),
-		})
+		if reqState != nil {
+			reqState.setDialResult("", true, policy.ReasonInvalidDomain, err.Error())
+		}
 		return nil, fmt.Errorf("strict gateway refused HTTP target %q: %w", host, err)
 	}
 
-	dstIP, err := g.ResolveUpstreamIP(normDomain)
+	dstIP, err := st.UpstreamClient.LookupDomain(normDomain, st.PreferredVersion)
 	if err != nil {
-		g.stats.IncHTTP(false)
-		g.logStore.Record(logging.AccessEntry{
-			Protocol: "http",
-			ClientIP: clientIPStr,
-			Domain:   normDomain,
-			Action:   policy.ActionDeny,
-			Reason:   policy.ReasonUpstreamDNSFailed,
-			Detail:   err.Error(),
-		})
+		if reqState != nil {
+			reqState.setDialResult("", false, policy.ReasonUpstreamDNSFailed, err.Error())
+		}
 		return nil, fmt.Errorf("strict gateway upstream DNS resolution failed for %q: %w", normDomain, err)
 	}
 
-	if err := g.ValidateDestinationIP(srcAddr, "http", normDomain, dstIP); err != nil {
-		return nil, err
+	if allowed, reason := st.Policy.CheckDestinationIP(dstIP); !allowed {
+		if reqState != nil {
+			reqState.setDialResult(dstIP.String(), true, reason, "blocked before dial")
+		}
+		return nil, fmt.Errorf("destination IP %s blocked (%s)", dstIP.String(), reason)
 	}
 
 	targetAddr := net.JoinHostPort(dstIP.String(), port)
-	conn, err := g.dialTargetTCP(ctx, targetAddr)
+	conn, err := g.dialWithState(ctx, st, targetAddr)
 	if err != nil {
-		g.stats.IncHTTP(false)
-		g.logStore.Record(logging.AccessEntry{
-			Protocol: "http",
-			ClientIP: clientIPStr,
-			Domain:   normDomain,
-			Action:   policy.ActionDeny,
-			Reason:   policy.ReasonUpstreamConnectFailed,
-			TargetIP: dstIP.String(),
-			Detail:   err.Error(),
-		})
+		if reqState != nil {
+			reqState.setDialResult(dstIP.String(), false, policy.ReasonUpstreamConnectFailed, err.Error())
+		}
 		return nil, err
 	}
 
-	g.stats.IncHTTP(true)
-	g.logStore.Record(logging.AccessEntry{
-		Protocol: "http",
-		ClientIP: clientIPStr,
-		Domain:   normDomain,
-		Action:   policy.ActionAllow,
-		Reason:   policy.ReasonAllowed,
-		TargetIP: dstIP.String(),
-		Detail:   hostHeader,
-	})
+	if reqState != nil {
+		reqState.setDialResult(dstIP.String(), false, policy.ReasonAllowed, "")
+	}
 	return conn, nil
 }
 
-// AuthorizeHTTPS 实现 sniproxy.GatewayHooks，对 HTTPS SNI 连接执行来源 IP 与域名二次校验。
-func (g *Gateway) AuthorizeHTTPS(srcAddr net.Addr, sni string) (bool, string, string) {
+// CompleteHTTPRequest 在单次 HTTP RoundTrip 结束时精确完成 1 次请求统计与 1 条审计日志（支持 Keep-Alive 复用）。
+func (g *Gateway) CompleteHTTPRequest(ctx context.Context, err error) {
+	reqState, ok := ctx.Value(httpReqContextKey{}).(*httpRequestState)
+	if !ok || reqState == nil {
+		return
+	}
+	targetIP, reused, policyBlocked, reason, detail := reqState.snapshot()
+	if err == nil {
+		g.stats.IncHTTP(true)
+		d := reqState.hostHeader
+		if reused {
+			d = d + " (keep-alive reused)"
+		}
+		g.logStore.Record(logging.AccessEntry{
+			Protocol: "http",
+			ClientIP: reqState.clientIPStr,
+			Domain:   reqState.normalizedHost,
+			Action:   policy.ActionAllow,
+			Reason:   policy.ReasonAllowed,
+			TargetIP: targetIP,
+			Detail:   d,
+		})
+		return
+	}
+
+	if reason == "" || reason == policy.ReasonAllowed {
+		reason = policy.ReasonUpstreamConnectFailed
+	}
+	if detail == "" {
+		detail = err.Error()
+	}
+	if policyBlocked {
+		g.stats.IncHTTP(false)
+	} else {
+		g.stats.IncHTTP(false)
+	}
+	g.logStore.Record(logging.AccessEntry{
+		Protocol: "http",
+		ClientIP: reqState.clientIPStr,
+		Domain:   reqState.normalizedHost,
+		Action:   policy.ActionDeny,
+		Reason:   reason,
+		TargetIP: targetIP,
+		Detail:   detail,
+	})
+}
+
+// RecordHTTPSPreAuthDeny 记录 HTTPS 握手前（如读 ClientHello 失败、缺失 SNI）的策略拒绝。
+func (g *Gateway) RecordHTTPSPreAuthDeny(srcAddr net.Addr, reason string, detail string) {
+	clientIP, ipErr := policy.ExtractClientIP(srcAddr)
+	clientIPStr := formatAddr(srcAddr, clientIP, ipErr)
+	g.stats.IncHTTPS(false)
+	g.logStore.Record(logging.AccessEntry{
+		Protocol: "https",
+		ClientIP: clientIPStr,
+		Domain:   "",
+		Action:   policy.ActionDeny,
+		Reason:   policy.Reason(reason),
+		Detail:   detail,
+	})
+}
+
+// BeginHTTPSConnection 在提取 SNI 后加载单一 RuntimeState 快照并执行客户端与 SNI 二次校验。
+func (g *Gateway) BeginHTTPSConnection(srcAddr net.Addr, sni string) (context.Context, bool, string, string) {
+	st := g.state.Load()
 	clientIP, ipErr := policy.ExtractClientIP(srcAddr)
 	clientIPStr := formatAddr(srcAddr, clientIP, ipErr)
 
-	dec := g.policyEngine.Evaluate(clientIP, sni)
+	if st == nil || st.Policy == nil {
+		g.stats.IncHTTPS(false)
+		g.logStore.Record(logging.AccessEntry{
+			Protocol: "https",
+			ClientIP: clientIPStr,
+			Domain:   strings.TrimSpace(sni),
+			Action:   policy.ActionDeny,
+			Reason:   policy.ReasonPolicyUninitialized,
+		})
+		return context.Background(), false, "", string(policy.ReasonPolicyUninitialized)
+	}
+
+	dec := st.Policy.Evaluate(clientIP, sni)
 	if !dec.Allowed {
 		g.stats.IncHTTPS(false)
 		g.logStore.Record(logging.AccessEntry{
@@ -629,70 +825,89 @@ func (g *Gateway) AuthorizeHTTPS(srcAddr net.Addr, sni string) (bool, string, st
 			Action:   policy.ActionDeny,
 			Reason:   dec.Reason,
 		})
-		return false, "", string(dec.Reason)
+		return context.Background(), false, "", string(dec.Reason)
 	}
-	return true, dec.NormalizedDomain, string(policy.ReasonAllowed)
+
+	connState := &httpsConnectionState{
+		runtime:       st,
+		srcAddr:       srcAddr,
+		clientIPStr:   clientIPStr,
+		normalizedSNI: dec.NormalizedDomain,
+	}
+	return context.WithValue(context.Background(), httpsConnContextKey{}, connState), true, dec.NormalizedDomain, string(policy.ReasonAllowed)
 }
 
-// ResolveUpstreamIP 使用网关当前原子生效的独立上游 DNS 客户端解析目标域名。
-func (g *Gateway) ResolveUpstreamIP(domain string) (netip.Addr, error) {
-	holder := g.upstream.Load()
-	if holder == nil || holder.dnsClient.Resolver == nil {
-		return netip.Addr{}, fmt.Errorf("upstream DNS client is not initialized")
+// ResolveAndDialHTTPS 使用同版本 RuntimeState 完成上游 DNS 解析、非公网目标拦截与出站拨号，
+// 并在结果最终确定时精确记录恰好 1 次统计与 1 条审计日志。
+func (g *Gateway) ResolveAndDialHTTPS(connCtx context.Context, lookupDomain string, port int) (net.Conn, string, error) {
+	connState, _ := connCtx.Value(httpsConnContextKey{}).(*httpsConnectionState)
+	if connState == nil || connState.runtime == nil {
+		return nil, "", errors.New("missing HTTPS connection runtime state")
 	}
-	return holder.dnsClient.LookupDomain(domain, holder.preferredVersion)
-}
+	st := connState.runtime
 
-// ValidateDestinationIP 校验上游解析出的目标 IP 是否为允许访问的公网地址。
-func (g *Gateway) ValidateDestinationIP(srcAddr net.Addr, proto, domain string, dstIP netip.Addr) error {
-	allowed, reason := g.policyEngine.CheckDestinationIP(dstIP)
-	if allowed {
-		return nil
-	}
-	clientIP, ipErr := policy.ExtractClientIP(srcAddr)
-	clientIPStr := formatAddr(srcAddr, clientIP, ipErr)
-
-	switch proto {
-	case "http":
-		g.stats.IncHTTP(false)
-	case "https":
+	dstIP, err := st.UpstreamClient.LookupDomain(lookupDomain, st.PreferredVersion)
+	if err != nil {
 		g.stats.IncHTTPS(false)
+		g.logStore.Record(logging.AccessEntry{
+			Protocol: "https",
+			ClientIP: connState.clientIPStr,
+			Domain:   connState.normalizedSNI,
+			Action:   policy.ActionDeny,
+			Reason:   policy.ReasonUpstreamDNSFailed,
+			Detail:   err.Error(),
+		})
+		return nil, "", err
 	}
+
+	if allowed, reason := st.Policy.CheckDestinationIP(dstIP); !allowed {
+		g.stats.IncHTTPS(false)
+		g.logStore.Record(logging.AccessEntry{
+			Protocol: "https",
+			ClientIP: connState.clientIPStr,
+			Domain:   connState.normalizedSNI,
+			Action:   policy.ActionDeny,
+			Reason:   reason,
+			TargetIP: dstIP.String(),
+		})
+		return nil, dstIP.String(), fmt.Errorf("destination IP %s blocked (%s)", dstIP.String(), reason)
+	}
+
+	targetAddr := net.JoinHostPort(dstIP.String(), strconv.Itoa(port))
+	target, err := g.dialWithState(connCtx, st, targetAddr)
+	if err != nil {
+		g.stats.IncHTTPS(false)
+		g.logStore.Record(logging.AccessEntry{
+			Protocol: "https",
+			ClientIP: connState.clientIPStr,
+			Domain:   connState.normalizedSNI,
+			Action:   policy.ActionDeny,
+			Reason:   policy.ReasonUpstreamConnectFailed,
+			TargetIP: dstIP.String(),
+			Detail:   err.Error(),
+		})
+		return nil, dstIP.String(), err
+	}
+
+	g.stats.IncHTTPS(true)
 	g.logStore.Record(logging.AccessEntry{
-		Protocol: proto,
-		ClientIP: clientIPStr,
-		Domain:   domain,
-		Action:   policy.ActionDeny,
-		Reason:   reason,
+		Protocol: "https",
+		ClientIP: connState.clientIPStr,
+		Domain:   connState.normalizedSNI,
+		Action:   policy.ActionAllow,
+		Reason:   policy.ReasonAllowed,
 		TargetIP: dstIP.String(),
 	})
-	return fmt.Errorf("destination IP %s blocked (%s)", dstIP.String(), reason)
+	return target, dstIP.String(), nil
 }
 
-// RecordAccess 实现 sniproxy.GatewayHooks，记录 HTTPS 放行或握手/上游异常日志。
-func (g *Gateway) RecordAccess(proto string, srcAddr net.Addr, domain string, allowed bool, reason string, targetIP string, detail string) {
-	clientIP, ipErr := policy.ExtractClientIP(srcAddr)
-	clientIPStr := formatAddr(srcAddr, clientIP, ipErr)
-
-	action := policy.ActionDeny
-	if allowed {
-		action = policy.ActionAllow
+// ResolveUpstreamIP 使用当前生效快照的独立上游 DNS 解析目标域名。
+func (g *Gateway) ResolveUpstreamIP(domain string) (netip.Addr, error) {
+	st := g.state.Load()
+	if st == nil || st.UpstreamClient.Resolver == nil {
+		return netip.Addr{}, fmt.Errorf("upstream DNS client is not initialized")
 	}
-	switch proto {
-	case "http":
-		g.stats.IncHTTP(allowed)
-	case "https":
-		g.stats.IncHTTPS(allowed)
-	}
-	g.logStore.Record(logging.AccessEntry{
-		Protocol: proto,
-		ClientIP: clientIPStr,
-		Domain:   domain,
-		Action:   action,
-		Reason:   policy.Reason(reason),
-		TargetIP: targetIP,
-		Detail:   detail,
-	})
+	return st.UpstreamClient.LookupDomain(domain, st.PreferredVersion)
 }
 
 // TrackConnection 实现 sniproxy.GatewayHooks，实时维护活动连接计数。
@@ -700,17 +915,17 @@ func (g *Gateway) TrackConnection(proto string) func() {
 	return g.stats.TrackConn(proto)
 }
 
-func (g *Gateway) dialTargetTCP(ctx context.Context, targetAddr string) (net.Conn, error) {
-	if g.proxyCfg != nil && g.proxyCfg.Dialer != nil && g.proxyCfg.Dialer != proxy.Direct {
-		return g.proxyCfg.Dialer.Dial("tcp", targetAddr)
+func (g *Gateway) dialWithState(ctx context.Context, st *RuntimeState, targetAddr string) (net.Conn, error) {
+	// 配置了 SOCKS5 或测试注入自定义 Dialer 时，严格使用对应 Dialer，绝不静默降级为直连。
+	if st.Dialer != nil && st.Dialer != proxy.Direct {
+		return st.Dialer.Dial("tcp", targetAddr)
+	}
+	if st.UseSOCKS5 {
+		return nil, errors.New("SOCKS5 dialer is required by configuration but unavailable (direct fallback forbidden)")
 	}
 	var localTCPAddr *net.TCPAddr
 	if g.proxyCfg != nil {
-		pref := ""
-		if cur := g.config.Load(); cur != nil {
-			pref = cur.ToPreferredVersion()
-		}
-		if srcIP := g.proxyCfg.PickSrcAddr(pref); srcIP != nil {
+		if srcIP := g.proxyCfg.PickSrcAddr(st.PreferredVersion); srcIP != nil {
 			localTCPAddr = &net.TCPAddr{IP: srcIP, Port: 0}
 		}
 	}

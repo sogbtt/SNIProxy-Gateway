@@ -184,38 +184,75 @@ func (e *Engine) Apply(cfg Config) error {
 	return nil
 }
 
-// Stats 返回当前快照的统计摘要；未初始化时返回零值。
-func (e *Engine) Stats() Stats {
-	snap := e.snapshot.Load()
-	if snap == nil {
+// CompileNextSnapshot 分配下一个单调递增版本号并编译不可变策略快照，但不立即切换。
+// 供上层协调器与配置、上游 DNS 客户端一起打包进单一原子 RuntimeState 后同步生效。
+func (e *Engine) CompileNextSnapshot(cfg Config) (*Snapshot, error) {
+	nextVer := e.version.Add(1)
+	return CompileSnapshot(cfg, nextVer)
+}
+
+// StoreSnapshot 将已编译好的不可变快照写入引擎（用于与外部 RuntimeState 保持同一快照指针）。
+func (e *Engine) StoreSnapshot(snap *Snapshot) {
+	e.snapshot.Store(snap)
+}
+
+// LoadSnapshot 返回当前生效的不可变策略快照指针。
+func (e *Engine) LoadSnapshot() *Snapshot {
+	return e.snapshot.Load()
+}
+
+// Version 返回快照版本号。
+func (s *Snapshot) Version() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.version
+}
+
+// Stats 返回单个快照的统计摘要。
+func (s *Snapshot) Stats() Stats {
+	if s == nil {
 		return Stats{}
 	}
 	return Stats{
-		Version:              snap.version,
-		LoadedAt:             snap.loadedAt,
-		EnabledExactCount:    len(snap.exactRules),
-		EnabledWildcardCount: len(snap.wildcardRules),
-		EnabledClientCount:   len(snap.clientRules),
+		Version:              s.version,
+		LoadedAt:             s.loadedAt,
+		EnabledExactCount:    len(s.exactRules),
+		EnabledWildcardCount: len(s.wildcardRules),
+		EnabledClientCount:   len(s.clientRules),
 	}
+}
+
+// Stats 返回当前快照的统计摘要；未初始化时返回零值。
+func (e *Engine) Stats() Stats {
+	return e.snapshot.Load().Stats()
 }
 
 // EvaluateClient 仅校验来源客户端 IP 是否在白名单内。
 func (e *Engine) EvaluateClient(srcIP netip.Addr) Decision {
-	snap := e.snapshot.Load()
-	if snap == nil {
+	return e.snapshot.Load().EvaluateClient(srcIP)
+}
+
+// EvaluateClient 在当前不可变快照上校验客户端 IP 是否在白名单内。
+func (s *Snapshot) EvaluateClient(srcIP netip.Addr) Decision {
+	if s == nil {
 		return Decision{Allowed: false, Action: ActionDeny, Reason: ReasonPolicyUninitialized}
 	}
-	return snap.checkClient(srcIP)
+	return s.checkClient(srcIP)
 }
 
 // Evaluate 对来源客户端 IP 与目标域名执行统一的严格白名单判定。
 func (e *Engine) Evaluate(srcIP netip.Addr, rawDomain string) Decision {
-	snap := e.snapshot.Load()
-	if snap == nil {
+	return e.snapshot.Load().Evaluate(srcIP, rawDomain)
+}
+
+// Evaluate 在当前不可变快照上执行来源客户端与目标域名的统一严格白名单判定。
+func (s *Snapshot) Evaluate(srcIP netip.Addr, rawDomain string) Decision {
+	if s == nil {
 		return Decision{Allowed: false, Action: ActionDeny, Reason: ReasonPolicyUninitialized}
 	}
 
-	clientDec := snap.checkClient(srcIP)
+	clientDec := s.checkClient(srcIP)
 	if !clientDec.Allowed {
 		return clientDec
 	}
@@ -230,7 +267,7 @@ func (e *Engine) Evaluate(srcIP netip.Addr, rawDomain string) Decision {
 		}
 	}
 
-	if len(snap.exactRules) == 0 && len(snap.wildcardRules) == 0 {
+	if len(s.exactRules) == 0 && len(s.wildcardRules) == 0 {
 		return Decision{
 			Allowed:          false,
 			Action:           ActionDeny,
@@ -240,7 +277,7 @@ func (e *Engine) Evaluate(srcIP netip.Addr, rawDomain string) Decision {
 		}
 	}
 
-	if rule, ok := snap.exactRules[norm]; ok {
+	if rule, ok := s.exactRules[norm]; ok {
 		return Decision{
 			Allowed:          true,
 			Action:           ActionAllow,
@@ -252,7 +289,7 @@ func (e *Engine) Evaluate(srcIP netip.Addr, rawDomain string) Decision {
 		}
 	}
 
-	for _, w := range snap.wildcardRules {
+	for _, w := range s.wildcardRules {
 		if strings.HasSuffix(norm, w.dotSuffix) || (w.includeApex && norm == w.baseDomain) {
 			return Decision{
 				Allowed:          true,
@@ -278,16 +315,20 @@ func (e *Engine) Evaluate(srcIP netip.Addr, rawDomain string) Decision {
 // CheckDestinationIP 校验上游解析出的目标 IP 是否允许代理连接。
 // 默认禁止访问本机、私网、链路本地、CGNAT、ULA、组播、未指定及网关自身地址。
 func (e *Engine) CheckDestinationIP(dstIP netip.Addr) (allowed bool, reason Reason) {
+	return e.snapshot.Load().CheckDestinationIP(dstIP)
+}
+
+// CheckDestinationIP 在当前不可变快照上校验目标 IP 是否允许代理连接。
+func (s *Snapshot) CheckDestinationIP(dstIP netip.Addr) (allowed bool, reason Reason) {
 	if !dstIP.IsValid() {
 		return false, ReasonPrivateTargetBlocked
 	}
 	ip := dstIP.Unmap()
 
-	snap := e.snapshot.Load()
-	if snap == nil {
+	if s == nil {
 		return false, ReasonPolicyUninitialized
 	}
-	if _, isSelf := snap.selfIPs[ip]; isSelf {
+	if _, isSelf := s.selfIPs[ip]; isSelf {
 		return false, ReasonSelfTargetBlocked
 	}
 	if IsNonPublicIP(ip) {
