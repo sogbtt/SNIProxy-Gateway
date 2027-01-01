@@ -1,0 +1,15 @@
+# Docker Engine 27+ / Compose v2.29+ 专用覆盖文件：
+# 显式通过 gw_priority 指定 Bridge 网卡 (00_gw_egress_bridge) 为容器默认出口，
+# 避免依赖网络名字典序推断默认网关。
+#
+# 使用方式：
+#   docker compose -f deployments/docker/docker-compose.yml \
+#                  -f deployments/docker/docker-compose.gw-priority.yml up -d
+
+services:
+  sniproxy-gateway:
+    networks:
+      00_gw_egress_bridge:
+        gw_priority: 100
+      99_gw_lan_macvlan:
+        gw_priority: 0
