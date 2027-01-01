@@ -28,12 +28,16 @@
    - `internal/logging/`：结构化访问审计日志（带容量上限的环形缓存、拒绝原因枚举、检索过滤与清理）。
    - `internal/gateway/`：严格网关协调器（配置校验与持久化、独立上游 DNS 原子热切换、活动连接与流量统计、`pkg.GatewayHooks` 实现）。
    - `internal/management/` + `web/`：第三阶段实现的轻量级中文 Web 管理后台（Apple 风格、身份认证、单二进制内嵌）。
-3. **Fail-Closed（故障默认拒绝）不可违背**：
-   - 严格模式必须通过显式入口启动（如 `--strict-gateway`、`--gateway-config <file>` 或配置 `gateway.enabled: true`）。
+3. **Fail-Closed（故障默认拒绝）与单一快照一致性不可违背**：
+   - 严格模式必须通过显式入口启动（如 `--strict-gateway`、`--gateway-config <file>` 或环境变量 `SNIPROXY_GATEWAY_STRICT=true` / `SNIPROXY_GATEWAY_CONFIG=<file>`）。
    - 严格模式初始化失败时，**禁止回退到原版开放模式**，必须立即报错退出。
-   - 所有安全策略（白名单、客户端列表、目标 IP 拦截器、独立上游 DNS 客户端）必须在 DNS/HTTP/HTTPS 开始对外监听之前**同步初始化完成**，严禁异步加载窗口期。
+   - 所有安全策略（白名单、客户端列表、目标 IP 拦截器、独立上游 DNS 客户端、严格出站拨号器）必须在对外监听之前**同步初始化完成**，并打包至单一不可变 `RuntimeState` 通过单个 `atomic.Pointer` 切换；单次请求/连接全程复用入口加载的同一快照，绝不混用新旧配置。
+   - 明确区分热更新字段与必须重启字段（监听地址、出站网卡、日志路径/上限）：修改必须重启字段时热更新直接返回 `*gateway.RestartRequiredError` 并保留旧快照，绝不制造假生效状态。
+   - 明确要求 SOCKS5 出网或 `upstream_dns_over_socks5: true` 时，初始化失败或协议不支持（如 `udp`/`udp6`/`quic` 走 SOCKS5）直接报错，**禁止静默降级为直连**。
+   - 统计指标严格区分策略放行（`PolicyAllowed`）、成功转发（`Allowed`）、策略拒绝（`PolicyDenied`）与上游失败（`UpstreamFailed`）；HTTP 按请求计数（覆盖 Keep-Alive 复用），HTTPS 按连接在最终态恰好计数一次。
    - 空白名单拒绝全部请求；配置热更新失败时保留上一份有效快照，绝不清空规则或扩大访问权限；上游 DNS 故障时绝不解除限制。
    - 严格模式**禁止自动探测公网 IP**（不调用 `GetPublicIPv4`/`GetPublicIPv6`）。
+   - 每阶段验收及整改记录持续追加维护于根目录 `PM_REPORT.md`。
 4. **DNS / HTTP / HTTPS 三面统一鉴权与防 SSRF**：
    - 三者共用同一 `policy.Engine` 实例。
    - HTTP 代理必须在 `http.Transport.DialContext` 中使用网关独立上游 DNS 解析，并对解析后的最终目标 IP 做非公网地址校验（`Unmap` 后拦截 Loopback、RFC1918、Link-Local、CGNAT、ULA、Multicast、Unspecified、网关自身 IP），避免 OS DNS 绕过、DNS 回环与 DNS Rebinding。
