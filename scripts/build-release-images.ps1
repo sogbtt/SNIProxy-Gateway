@@ -5,7 +5,7 @@
 #   - SHA256SUMS.txt
 
 param(
-    [string]$Version = "v0.1.0-beta.1",
+    [string]$Version = "v1.0.0",
     [string]$OutDir = "dist"
 )
 

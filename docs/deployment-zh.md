@@ -62,19 +62,19 @@ curl -fsSL -o config/gateway.yaml https://raw.githubusercontent.com/sogbtt/SNIPr
 
 当软路由无法直接访问 `ghcr.io` 时，从 [Releases 页面](https://github.com/sogbtt/SNIProxy-Gateway/releases) 下载对应架构包：
 
-- `x86_64`（AMD64）：`sniproxy-gateway-v0.1.0-beta.2-linux-amd64.tar`
-- `aarch64`（ARM64）：`sniproxy-gateway-v0.1.0-beta.2-linux-arm64.tar`
+- `x86_64`（AMD64）：`sniproxy-gateway-v1.0.0-linux-amd64.tar`
+- `aarch64`（ARM64）：`sniproxy-gateway-v1.0.0-linux-arm64.tar`
 
 上传到 `/opt/sniproxy-gateway/` 后执行校验与导入：
 
 ```sh
 cd /opt/sniproxy-gateway
 sha256sum -c SHA256SUMS.txt --ignore-missing
-docker load -i sniproxy-gateway-v0.1.0-beta.2-linux-amd64.tar
+docker load -i sniproxy-gateway-v1.0.0-linux-amd64.tar
 docker images | grep sniproxy-gateway
 ```
 
-> 如离线镜像标签为本地名 `sniproxy-gateway:v0.1.0-beta.2`，请将 `.env` 中的 `GATEWAY_IMAGE` 改为 `sniproxy-gateway:v0.1.0-beta.2` 后再执行 `docker compose up -d`。
+> 如离线镜像标签为本地名 `sniproxy-gateway:v1.0.0`，请将 `.env` 中的 `GATEWAY_IMAGE` 改为 `sniproxy-gateway:v1.0.0` 后再执行 `docker compose up -d`。
 
 ---
 
