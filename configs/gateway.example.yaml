@@ -56,6 +56,16 @@ logging:
   # 单日志文件滚动上限（MB），最多保留当前文件 + .1 备份
   max_file_mb: 10
 
+# 内置中文 Web 管理后台配置（独立于代理客户端 clients 白名单，避免受限设备访问）
+management:
+  enabled: true
+  bind: "192.168.1.53:8088"
+  auth_file: "/etc/sniproxy-gateway/auth.json"
+  allowed_cidrs:
+    - "192.168.1.10/32"
+    - "127.0.0.1/32"
+  session_ttl_hours: 12
+
 # 允许使用本隔离网关的局域网设备白名单（支持单 IP 或 CIDR）
 clients:
   - id: "ps5-main"

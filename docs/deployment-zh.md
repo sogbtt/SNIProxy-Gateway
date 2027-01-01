@@ -56,11 +56,12 @@ mkdir -p /opt/sniproxy-gateway/config /opt/sniproxy-gateway/logs
 cp deployments/docker/gateway.minimal.yaml /opt/sniproxy-gateway/config/gateway.yaml
 ```
 
-编辑 `/opt/sniproxy-gateway/config/gateway.yaml`，至少核对 4 处：
+编辑 `/opt/sniproxy-gateway/config/gateway.yaml`，至少核对 5 处：
 1. `network.gateway_ipv4` 与 `bind_*`：改为您的隔离网关局域网 IP（默认 `192.168.1.53`）；
-2. `clients`：填入受限设备（如 PS5 `192.168.1.99`）及临时测试机 IP；
-3. `domains`：按需增减白名单域名（`exact` 精确匹配，`wildcard` 严格子域名通配符如 `*.github.com`）；
-4. `network.upstream_dns`（以及可选的 `upstream_socks5`）：
+2. `management.bind` 与 `management.allowed_cidrs`：管理后台默认监听 `192.168.1.53:8088`，请将您的管理电脑/手机 IP 加入 `allowed_cidrs`（**不要**将受限设备 PS5 加入管理白名单）；
+3. `clients`：填入受限设备（如 PS5 `192.168.1.99`）及临时测试机 IP；
+4. `domains`：按需增减白名单域名（`exact` 精确匹配，`wildcard` 严格子域名通配符如 `*.github.com`）；
+5. `network.upstream_dns`（以及可选的 `upstream_socks5`）：
    - **直连出网**：保持 `https://dns.alidns.com/dns-query` 或 `udp://223.5.5.5:53`；
    - **经宿主机 MOMO SOCKS5 出网**：填写 `upstream_socks5: "socks5://172.28.0.1:<MOMO端口>"`、`upstream_dns: "tcp://1.1.1.1:53"`（或 DoH `https://...`）与 `upstream_dns_over_socks5: true`（注意：开启代理 DNS 时禁止 `udp`/`quic`，故障直接报错绝不降级直连）。
 
@@ -111,7 +112,18 @@ sh deployments/openwrt/verify-network.sh
 - 必须看到：`[PASS] 容器内核默认路由验证通过：default via 172.28.0.1 ...`；
 - 确认宿主机 `dnsmasq (53)` 和 `LuCI (80/443)` 监听完好无冲突。
 
-### 2. 受限设备（PS5 / 白名单测试机）功能与隔离测试
+### 2. 登录中文 Web 管理后台
+
+在 `management.allowed_cidrs` 允许的电脑或手机浏览器中打开：
+
+```text
+http://192.168.1.53:8088
+```
+
+- 首次访问将自动引导设置管理员密码（至少 8 位），密码使用 scrypt 独立保存于 `/opt/sniproxy-gateway/config/auth.json`（也可通过环境变量 `SNIPROXY_MANAGEMENT_INIT_PASSWORD` 在首次启动时预设）；
+- 进入后台即可在「运行概览」「域名白名单」「访问日志（支持实时刷新/暂停/合并统计/一键精确加白）」「客户端管理」「系统设置」中进行全中文实时管控，修改即时生效并自动持久化至 `gateway.yaml`。
+
+### 3. 受限设备（PS5 / 白名单测试机）功能与隔离测试
 
 将受限设备的 **主 DNS 设为 `192.168.1.53`**（不要填写备用 DNS）：
 

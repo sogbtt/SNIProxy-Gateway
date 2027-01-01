@@ -39,6 +39,17 @@ logging:
   access_log_file: "/var/log/sniproxy-gateway/access.jsonl"
   max_file_mb: 10
 
+# 内置中文 Web 管理后台（独立端口，仅允许受信任管理设备访问，独立于代理 clients 白名单）
+management:
+  enabled: true
+  bind: "192.168.1.53:8088"
+  auth_file: "/etc/sniproxy-gateway/auth.json"
+  # 建议仅填写管理员电脑/手机固定 IP，避免将受限设备（如 PS5 192.168.1.99）纳入管理访问范围
+  allowed_cidrs:
+    - "192.168.1.10/32"
+    - "127.0.0.1/32"
+  session_ttl_hours: 12
+
 # 允许使用本网关的局域网设备白名单（为空时拒绝所有设备）
 clients:
   - id: "ps5"

@@ -144,10 +144,11 @@ func main() {
 		Entrypoint: []string{"/sniproxy"},
 		Cmd:        []string{"--strict-gateway", "--gateway-config", "/etc/sniproxy-gateway/gateway.yaml"},
 		ExposedPorts: map[string]struct{}{
-			"53/udp":  {},
-			"53/tcp":  {},
-			"80/tcp":  {},
-			"443/tcp": {},
+			"53/udp":   {},
+			"53/tcp":   {},
+			"80/tcp":   {},
+			"443/tcp":  {},
+			"8088/tcp": {},
 		},
 		WorkingDir: "/",
 		Labels: map[string]string{

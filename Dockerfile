@@ -34,7 +34,7 @@ COPY --from=builder /out/sniproxy /sniproxy
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     NO_COLOR=true
 
-EXPOSE 53/udp 53/tcp 80/tcp 443/tcp
+EXPOSE 53/udp 53/tcp 80/tcp 443/tcp 8088/tcp
 
 ENTRYPOINT ["/sniproxy"]
 CMD ["--strict-gateway", "--gateway-config", "/etc/sniproxy-gateway/gateway.yaml"]
