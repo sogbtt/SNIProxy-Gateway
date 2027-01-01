@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/rs/zerolog"
 	"gopkg.in/yaml.v3"
 )
 
@@ -129,6 +130,7 @@ func (g *Gateway) ApplyAndPersist(newCfg *Config) error {
 
 	prevState := g.state.Swap(nextState)
 	g.policyEngine.StoreSnapshot(nextState.Policy)
+	zerolog.SetGlobalLevel(nextState.LogLevel)
 	if prevState != nil && prevState.HTTPTransport != nil {
 		prevState.HTTPTransport.CloseIdleConnections()
 	}

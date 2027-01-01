@@ -1,9 +1,15 @@
 package gateway
 
 import (
+	"bytes"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/miekg/dns"
+	"github.com/rs/zerolog"
 )
 
 func TestLoadExampleConfig(t *testing.T) {
@@ -193,5 +199,78 @@ logging:
 	fields := DetectRestartRequiredChanges(base, restartNext)
 	if len(fields) != 3 {
 		t.Fatalf("expected 3 restart-required fields, got %v", fields)
+	}
+}
+
+func TestHotReloadLogLevelTakesEffect(t *testing.T) {
+	origGlobal := zerolog.GlobalLevel()
+	t.Cleanup(func() { zerolog.SetGlobalLevel(origGlobal) })
+
+	var logBuf bytes.Buffer
+	testLogger := zerolog.New(&logBuf)
+
+	cfg, err := ParseConfigBytes([]byte(`
+mode: strict
+network:
+  gateway_ipv4: "192.168.1.53"
+  bind_dns_udp: "127.0.0.1:0"
+  bind_http: "127.0.0.1:0"
+  bind_https: "127.0.0.1:0"
+  upstream_dns: "udp://127.0.0.1:5353"
+logging:
+  level: "error"
+clients:
+  - id: "ps5"
+    cidr: "192.168.1.99"
+    enabled: true
+domains:
+  - id: "gh"
+    pattern: "github.com"
+    match_type: "exact"
+    enabled: true
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gw, err := New(cfg, WithLogger(testLogger))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gw.Close() }()
+
+	if zerolog.GlobalLevel() != zerolog.ErrorLevel || gw.CurrentLogLevel() != zerolog.ErrorLevel {
+		t.Fatalf("expected initial error level, got global=%s current=%s", zerolog.GlobalLevel(), gw.CurrentLogLevel())
+	}
+
+	// error 等级下允许的 DNS 查询（INFO 日志）不应输出
+	gw.HandleDNS(&net.UDPAddr{IP: net.ParseIP("192.168.1.99"), Port: 12345}, dns.Question{Name: "github.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
+	if logBuf.Len() != 0 {
+		t.Fatalf("expected no INFO log output when logging.level=error, got %q", logBuf.String())
+	}
+
+	// 热更新日志等级为 info -> 必须真实生效并输出后续 INFO 日志
+	next := gw.Config()
+	next.Logging.Level = "info"
+	if err := gw.ApplyConfig(next); err != nil {
+		t.Fatalf("ApplyConfig logging.level=info failed: %v", err)
+	}
+	if zerolog.GlobalLevel() != zerolog.InfoLevel || gw.CurrentLogLevel() != zerolog.InfoLevel {
+		t.Fatalf("expected reloaded info level, got global=%s current=%s", zerolog.GlobalLevel(), gw.CurrentLogLevel())
+	}
+
+	gw.HandleDNS(&net.UDPAddr{IP: net.ParseIP("192.168.1.99"), Port: 12345}, dns.Question{Name: "github.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET})
+	if !strings.Contains(logBuf.String(), "gateway access") {
+		t.Fatalf("expected INFO log output after hot reload to info, got %q", logBuf.String())
+	}
+
+	// 非法日志等级必须拒绝热更新且保留当前 info 等级
+	bad := gw.Config()
+	bad.Logging.Level = "invalid_level"
+	if err := gw.ApplyConfig(bad); err == nil {
+		t.Fatal("expected error for invalid logging.level")
+	}
+	if zerolog.GlobalLevel() != zerolog.InfoLevel {
+		t.Fatalf("failed reload must preserve previous info level, got %s", zerolog.GlobalLevel())
 	}
 }

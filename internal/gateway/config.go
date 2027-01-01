@@ -13,8 +13,25 @@ import (
 	"time"
 
 	"github.com/mosajjal/sniproxy/v2/internal/policy"
+	"github.com/rs/zerolog"
 	"gopkg.in/yaml.v3"
 )
+
+// ParseLogLevel 解析并校验严格网关支持的日志等级（debug / info / warn / error）。
+func ParseLogLevel(raw string) (zerolog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return zerolog.DebugLevel, nil
+	case "info", "":
+		return zerolog.InfoLevel, nil
+	case "warn", "warning":
+		return zerolog.WarnLevel, nil
+	case "error":
+		return zerolog.ErrorLevel, nil
+	default:
+		return zerolog.InfoLevel, fmt.Errorf("invalid logging.level %q (expected debug, info, warn, or error)", raw)
+	}
+}
 
 // RestartRequiredError 表示热更新包含必须重启服务才能生效的字段。
 // 严格模式绝不允许出现“配置对外显示已生效，底层仍沿用旧监听/旧资源”的假热更新状态。
@@ -159,6 +176,8 @@ func (c *Config) normalizeDefaults() {
 	}
 	if c.Logging.Level == "" {
 		c.Logging.Level = "info"
+	} else {
+		c.Logging.Level = strings.ToLower(strings.TrimSpace(c.Logging.Level))
 	}
 	if c.Logging.MaxEntries <= 0 {
 		c.Logging.MaxEntries = 10000
@@ -274,6 +293,10 @@ func (c *Config) Validate() error {
 	case RejectNXDOMAIN, RejectREFUSED:
 	default:
 		return fmt.Errorf("invalid dns.reject_rcode %q (expected NXDOMAIN or REFUSED)", c.DNS.RejectRcode)
+	}
+
+	if _, err := ParseLogLevel(c.Logging.Level); err != nil {
+		return err
 	}
 
 	// 校验所有策略规则语法（空白名单本身合法，将在运行期按 Fail-Closed 拒绝全部请求）。

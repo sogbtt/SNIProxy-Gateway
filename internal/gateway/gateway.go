@@ -40,6 +40,7 @@ type RuntimeState struct {
 	Dialer           proxy.Dialer
 	UseSOCKS5        bool
 	HTTPTransport    *http.Transport
+	LogLevel         zerolog.Level
 }
 
 type httpReqContextKey struct{}
@@ -203,9 +204,10 @@ func New(cfg *Config, opts ...Option) (*Gateway, error) {
 		return nil, err
 	}
 
-	// 单一原子写入，并在对外监听之前完成同步生效
+	// 单一原子写入，并在对外监听之前完成同步生效（含全局日志等级）
 	g.policyEngine.StoreSnapshot(initialState.Policy)
 	g.state.Store(initialState)
+	zerolog.SetGlobalLevel(initialState.LogLevel)
 	baseCfg.DNSClient = initialState.UpstreamClient
 	baseCfg.Dialer = initialState.Dialer
 	baseCfg.GatewayHooks = g
@@ -331,6 +333,10 @@ func (g *Gateway) compileRuntimeState(cfg *Config, baseCfg *sniproxy.Config) (*R
 	if err != nil {
 		return nil, fmt.Errorf("failed to compile policy snapshot: %w", err)
 	}
+	logLvl, err := ParseLogLevel(cfg.Logging.Level)
+	if err != nil {
+		return nil, err
+	}
 	st := &RuntimeState{
 		Version:          snap.Version(),
 		LoadedAt:         time.Now().UTC(),
@@ -341,6 +347,7 @@ func (g *Gateway) compileRuntimeState(cfg *Config, baseCfg *sniproxy.Config) (*R
 		PreferredVersion: cfg.ToPreferredVersion(),
 		Dialer:           dialer,
 		UseSOCKS5:        useSOCKS5,
+		LogLevel:         logLvl,
 	}
 	// 每个 RuntimeState 持有专属 HTTP Transport：同版本内可复用 Keep-Alive 连接池，
 	// 热更新后切换至全新 Transport 并立即关闭旧版本空闲连接，杜绝跨配置版本复用旧上游/旧策略连接。
@@ -364,6 +371,14 @@ func (g *Gateway) SNIProxyConfig() *sniproxy.Config {
 // RuntimeSnapshot 返回当前单一不可变 RuntimeState 指针。
 func (g *Gateway) RuntimeSnapshot() *RuntimeState {
 	return g.state.Load()
+}
+
+// CurrentLogLevel 返回当前生效快照的日志等级。
+func (g *Gateway) CurrentLogLevel() zerolog.Level {
+	if st := g.state.Load(); st != nil {
+		return st.LogLevel
+	}
+	return zerolog.GlobalLevel()
 }
 
 // Config 返回当前生效配置的深拷贝。
@@ -459,10 +474,11 @@ func (g *Gateway) ApplyConfig(newCfg *Config) error {
 		return err
 	}
 
-	// 单一原子切换 RuntimeState（并同步更新 policyEngine 指向同一不可变快照），
+	// 单一原子切换 RuntimeState（并同步更新 policyEngine、全局日志等级与保留周期），
 	// 切换完成后主动回收上一版本 HTTP Transport 的空闲连接，避免残留旧连接占用资源。
 	prevState := g.state.Swap(nextState)
 	g.policyEngine.StoreSnapshot(nextState.Policy)
+	zerolog.SetGlobalLevel(nextState.LogLevel)
 	if prevState != nil && prevState.HTTPTransport != nil {
 		prevState.HTTPTransport.CloseIdleConnections()
 	}
