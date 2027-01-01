@@ -338,9 +338,9 @@
         return `<tr>
           <td class="mono">${esc(formatTime(r.timestamp))}</td>
           <td class="mono">${esc(r.client_ip || "—")}</td>
-          <td class="mono">${esc(r.domain || "(空)")}</td>
+          <td class="mono col-ov-domain" title="${esc(r.domain || "")}">${esc(r.domain || "(空)")}</td>
           <td><span class="badge badge-deny">${esc(r.reason_text || r.reason)}</span></td>
-          <td>${actionBtn}</td>
+          <td class="col-actions">${actionBtn}</td>
         </tr>`;
       }
       const badge = r.action === "allow"
@@ -349,9 +349,9 @@
       return `<tr>
         <td class="mono">${esc(formatTime(r.timestamp))}</td>
         <td class="mono">${esc(r.client_ip || "—")}</td>
-        <td class="mono">${esc(r.domain || "(空)")}</td>
+        <td class="mono col-ov-domain" title="${esc(r.domain || "")}">${esc(r.domain || "(空)")}</td>
         <td><span class="badge badge-gray">${esc((r.protocol || "").toUpperCase())}</span></td>
-        <td>${badge}</td>
+        <td class="col-actions">${badge}</td>
       </tr>`;
     }).join("");
     bindQuickWhitelistButtons(tbody);
@@ -596,6 +596,7 @@
 
       const thead = $("logs-thead");
       const tbody = $("logs-tbody");
+      const mobileList = $("logs-mobile-list");
       const items = data.items || [];
 
       if (data.aggregated) {
@@ -610,6 +611,7 @@
         </tr>`;
         if (!items.length) {
           tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">暂无匹配的合并记录</td></tr>`;
+          mobileList.innerHTML = `<div class="log-mcard-empty">暂无匹配的合并记录</div>`;
           return;
         }
         tbody.innerHTML = items.map((r) => {
@@ -617,7 +619,7 @@
             ? `<button class="btn btn-primary btn-xs js-quick-wl" data-domain="${esc(r.domain)}">一键加白</button>`
             : (r.already_whitelisted ? `<span class="badge badge-allow">已在白名单</span>` : `<span class="text-muted">—</span>`);
           return `<tr>
-            <td class="mono"><strong>${esc(r.domain)}</strong></td>
+            <td class="mono" title="${esc(r.domain)}"><strong>${esc(r.domain)}</strong></td>
             <td><strong>${r.total_count}</strong> <span class="text-muted">(</span><span class="text-green">${r.allowed_count}</span> / <span class="text-red">${r.denied_count}</span><span class="text-muted">)</span></td>
             <td>${(r.protocols || []).map((p) => `<span class="badge badge-gray">${esc(p.toUpperCase())}</span>`).join(" ")}</td>
             <td class="mono">${esc(r.last_client_ip || "—")}</td>
@@ -625,6 +627,32 @@
             <td><span class="badge ${r.last_action === "allow" ? "badge-allow" : "badge-deny"}">${esc(r.last_reason_text || r.last_reason)}</span></td>
             <td class="col-actions">${opBtn}</td>
           </tr>`;
+        }).join("");
+
+        mobileList.innerHTML = items.map((r) => {
+          const opBtn = r.can_quick_whitelist
+            ? `<button class="btn btn-primary btn-xs js-quick-wl" data-domain="${esc(r.domain)}">一键加白</button>`
+            : (r.already_whitelisted ? `<span class="badge badge-allow">已在白名单</span>` : ``);
+          const protos = (r.protocols || []).map((p) => `<span class="badge badge-gray">${esc(p.toUpperCase())}</span>`).join(" ");
+          return `<div class="log-mcard">
+            <div class="log-mcard-top">
+              <div class="log-mcard-domain">${esc(r.domain)}</div>
+              <span class="badge ${r.last_action === "allow" ? "badge-allow" : "badge-deny"}">共 ${r.total_count} 次</span>
+            </div>
+            <div class="log-mcard-reason">
+              <span class="badge ${r.last_action === "allow" ? "badge-allow" : "badge-deny"}">${esc(r.last_reason_text || r.last_reason)}</span>
+              ${protos}
+            </div>
+            <div class="log-mcard-meta">
+              <span class="mono">${esc(r.last_client_ip || "—")}</span>
+              <span>·</span>
+              <span class="mono">${esc(formatTime(r.last_seen))}</span>
+            </div>
+            <div class="log-mcard-foot">
+              <div class="log-mcard-stat">放行 <b class="text-green">${r.allowed_count}</b> · 拦截 <b class="text-red">${r.denied_count}</b></div>
+              ${opBtn}
+            </div>
+          </div>`;
         }).join("");
       } else {
         thead.innerHTML = `<tr>
@@ -638,6 +666,7 @@
         </tr>`;
         if (!items.length) {
           tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">暂无匹配的访问日志</td></tr>`;
+          mobileList.innerHTML = `<div class="log-mcard-empty">暂无匹配的访问日志</div>`;
           return;
         }
         tbody.innerHTML = items.map((r) => {
@@ -651,15 +680,45 @@
           return `<tr>
             <td class="mono">${esc(formatTime(r.timestamp))}</td>
             <td class="mono">${esc(r.client_ip || "—")}</td>
-            <td class="mono"><strong>${esc(r.domain || "(空)")}</strong></td>
+            <td class="mono" title="${esc(r.domain || "")}"><strong>${esc(r.domain || "(空)")}</strong></td>
             <td><span class="badge badge-gray">${esc(protoLabel)}</span></td>
             <td>${actionBadge}</td>
             <td><span title="${esc(r.detail || "")}">${esc(r.reason_text || r.reason)}</span></td>
             <td class="col-actions">${opBtn}</td>
           </tr>`;
         }).join("");
+
+        mobileList.innerHTML = items.map((r) => {
+          const actionBadge = r.action === "allow"
+            ? `<span class="badge badge-allow">放行</span>`
+            : `<span class="badge badge-deny">拦截</span>`;
+          const protoLabel = r.query_type ? `${(r.protocol || "").toUpperCase()} ${r.query_type}` : (r.protocol || "").toUpperCase();
+          const opBtn = r.can_quick_whitelist
+            ? `<button class="btn btn-primary btn-xs js-quick-wl" data-domain="${esc(r.domain)}">一键加白</button>`
+            : (r.already_whitelisted ? `<span class="badge badge-gray">已加白</span>` : ``);
+          const footer = opBtn
+            ? `<div class="log-mcard-foot"><span class="log-mcard-stat">${r.can_quick_whitelist ? "支持精确匹配一键放行" : "已在域名白名单"}</span>${opBtn}</div>`
+            : "";
+          return `<div class="log-mcard">
+            <div class="log-mcard-top">
+              <div class="log-mcard-domain">${esc(r.domain || "(空)")}</div>
+              ${actionBadge}
+            </div>
+            <div class="log-mcard-reason">
+              <span class="badge ${r.action === "allow" ? "badge-allow" : "badge-deny"}">${esc(r.reason_text || r.reason)}</span>
+              <span class="badge badge-gray">${esc(protoLabel)}</span>
+            </div>
+            <div class="log-mcard-meta">
+              <span class="mono">${esc(r.client_ip || "—")}</span>
+              <span>·</span>
+              <span class="mono">${esc(formatTime(r.timestamp))}</span>
+            </div>
+            ${footer}
+          </div>`;
+        }).join("");
       }
       bindQuickWhitelistButtons(tbody);
+      bindQuickWhitelistButtons(mobileList);
     } catch (err) {
       if (!silent) showToast(err.message, "error");
     }
@@ -739,11 +798,11 @@
         return;
       }
       tbody.innerHTML = state.clients.map((c) => `<tr>
-        <td><strong>${esc(c.name || "未命名设备")}</strong></td>
-        <td class="mono">${esc(c.cidr)}</td>
-        <td class="text-muted">${esc(c.note || "—")}</td>
-        <td class="mono">${esc(formatDateTime(c.last_seen))}</td>
-        <td><strong>${c.total_requests || 0}</strong> <span class="text-muted">(</span><span class="text-green">${c.allowed_requests || 0}</span> / <span class="text-red">${c.denied_requests || 0}</span><span class="text-muted">)</span></td>
+        <td class="col-client-name"><strong>${esc(c.name || "未命名设备")}</strong></td>
+        <td class="mono col-client-cidr">${esc(c.cidr)}</td>
+        <td class="text-muted col-client-note">${esc(c.note || "—")}</td>
+        <td class="mono col-client-time">${esc(formatDateTime(c.last_seen))}</td>
+        <td class="col-client-stats"><strong>${c.total_requests || 0}</strong> <span class="text-muted">(</span><span class="text-green">${c.allowed_requests || 0}</span> / <span class="text-red">${c.denied_requests || 0}</span><span class="text-muted">)</span></td>
         <td>
           <label class="switch-label">
             <input type="checkbox" class="js-client-toggle" data-id="${esc(c.id)}" ${c.enabled ? "checked" : ""}>

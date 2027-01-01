@@ -171,16 +171,16 @@
           </div>
         </div>
 
-        <div class="split-grid">
+        <div class="split-grid overview-logs-grid">
           <div class="card">
             <div class="card-head">
               <h3>最近访问记录</h3>
               <button class="btn-link" data-jump="logs">查看全部日志</button>
             </div>
             <div class="table-wrap">
-              <table class="data-table">
+              <table class="data-table overview-table">
                 <thead>
-                  <tr><th>时间</th><th>设备 IP</th><th>域名</th><th>协议</th><th>结果</th></tr>
+                  <tr><th>时间</th><th>设备 IP</th><th>域名</th><th>协议</th><th class="col-actions">结果</th></tr>
                 </thead>
                 <tbody id="ov-recent-all">
                   <tr><td colspan="5" class="empty-cell">暂无访问记录</td></tr>
@@ -195,9 +195,9 @@
               <button class="btn-link" data-jump="logs-denied">仅看拦截</button>
             </div>
             <div class="table-wrap">
-              <table class="data-table">
+              <table class="data-table overview-table">
                 <thead>
-                  <tr><th>时间</th><th>设备 IP</th><th>域名</th><th>原因</th><th>操作</th></tr>
+                  <tr><th>时间</th><th>设备 IP</th><th>域名</th><th>原因</th><th class="col-actions">操作</th></tr>
                 </thead>
                 <tbody id="ov-recent-denied">
                   <tr><td colspan="5" class="empty-cell">暂无拦截记录</td></tr>
@@ -300,7 +300,7 @@
           </div>
         </div>
 
-        <div class="card">
+        <div class="card logs-desktop-card">
           <div class="table-wrap">
             <table class="data-table">
               <thead id="logs-thead">
@@ -320,6 +320,9 @@
             </table>
           </div>
         </div>
+
+        <!-- 手机端访问日志卡片视图（<=820px 自动展示，免横向滑动） -->
+        <div id="logs-mobile-list" class="mobile-log-list" aria-label="访问日志卡片列表"></div>
       </section>
 
       <!-- 页面 4：客户端管理 -->
@@ -336,7 +339,7 @@
 
         <div class="card">
           <div class="table-wrap">
-            <table class="data-table">
+            <table class="data-table clients-table">
               <thead>
                 <tr>
                   <th>设备名称</th>
@@ -500,7 +503,7 @@
 
           <div class="card settings-card">
             <h3>配置备份与恢复</h3>
-            <p class="field-hint">导出的 YAML 备份仅包含白名单、客户端及网络策略，绝不包含管理员密码哈希或会话凭据。</p>
+            <p class="field-hint">导出的 YAML 备份会自动隐藏管理员密码、SOCKS5 密码与上游 DNS URL 凭据；恢复脱敏备份时会自动保留原有凭据。</p>
             <div class="backup-actions">
               <button id="btn-backup-export" class="btn btn-secondary">下载配置备份 (.yaml)</button>
               <label class="btn btn-secondary file-btn">

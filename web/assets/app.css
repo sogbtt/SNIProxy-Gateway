@@ -372,6 +372,109 @@ html, body {
   gap: 16px;
 }
 
+/* 运行概览日志采用单列宽卡片，彻底避免桌面端 5 列表格出现横向滚动 */
+.overview-logs-grid {
+  grid-template-columns: 1fr;
+}
+
+.overview-table td.col-ov-domain {
+  max-width: 360px;
+}
+
+.clients-table .col-client-name,
+.clients-table .col-client-cidr,
+.clients-table .col-client-time,
+.clients-table .col-client-stats {
+  white-space: nowrap;
+}
+
+.clients-table .col-client-time {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.clients-table .col-client-note {
+  min-width: 160px;
+  max-width: 280px;
+  white-space: normal;
+  word-break: break-word;
+  line-height: 1.45;
+}
+
+/* 手机端访问日志卡片布局（桌面端隐藏） */
+.mobile-log-list {
+  display: none;
+}
+
+.log-mcard {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 13px 14px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.log-mcard-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.log-mcard-domain {
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-all;
+  line-height: 1.38;
+  min-width: 0;
+  flex: 1;
+}
+
+.log-mcard-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.log-mcard-reason {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.log-mcard-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.log-mcard-stat {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.log-mcard-empty {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--text-tertiary);
+  font-size: 13px;
+}
+
 /* 工具栏与表单 */
 .toolbar-card {
   padding: 14px 16px;
@@ -894,6 +997,19 @@ html, body {
   }
   .count-pill {
     margin-left: 0;
+  }
+  .logs-desktop-card {
+    display: none;
+  }
+  .mobile-log-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .log-mcard .js-quick-wl {
+    padding: 6px 12px;
+    font-size: 12px;
+    min-height: 30px;
   }
   .mobile-tabbar {
     display: grid;
