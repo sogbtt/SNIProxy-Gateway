@@ -22,6 +22,9 @@ type StatsSnapshot struct {
 	DNSAllowed  int64 `json:"dns_allowed"`
 	DNSDenied   int64 `json:"dns_denied"`
 
+	BlacklistBlocked int64 `json:"blacklist_blocked"`
+	LocalResponses   int64 `json:"local_responses"`
+
 	HTTPRequests       int64 `json:"http_requests"`
 	HTTPPolicyAllowed  int64 `json:"http_policy_allowed"`
 	HTTPAllowed        int64 `json:"http_allowed"`
@@ -38,9 +41,11 @@ type StatsSnapshot struct {
 	ActiveHTTPSConns int64 `json:"active_https_conns"`
 	ActiveTotalConns int64 `json:"active_total_conns"`
 
-	PolicyVersion        uint64    `json:"policy_version"`
-	EnabledDomains       int       `json:"enabled_domains"`
-	EnabledClients       int       `json:"enabled_clients"`
+	PolicyVersion         uint64    `json:"policy_version"`
+	EnabledDomains        int       `json:"enabled_domains"`
+	EnabledBlacklistRules int       `json:"enabled_blacklist_rules"`
+	EnabledClients        int       `json:"enabled_clients"`
+	PendingDomainCount    int       `json:"pending_domain_count"`
 	ReloadCount          int64     `json:"reload_count"`
 	LastReloadAt         time.Time `json:"last_reload_at,omitempty"`
 	LastReloadError      string    `json:"last_reload_error,omitempty"`
@@ -64,9 +69,11 @@ const (
 type Stats struct {
 	startedAt time.Time
 
-	dnsRequests atomic.Int64
-	dnsAllowed  atomic.Int64
-	dnsDenied   atomic.Int64
+	dnsRequests      atomic.Int64
+	dnsAllowed       atomic.Int64
+	dnsDenied        atomic.Int64
+	blacklistBlocked atomic.Int64
+	localResponses   atomic.Int64
 
 	httpRequests       atomic.Int64
 	httpPolicyAllowed  atomic.Int64
@@ -105,6 +112,16 @@ func (s *Stats) RecordDNS(allowed bool) {
 	} else {
 		s.dnsDenied.Add(1)
 	}
+}
+
+// RecordBlacklistBlock 记录一次黑名单拦截（覆盖 DNS/HTTP/HTTPS）。
+func (s *Stats) RecordBlacklistBlock() {
+	s.blacklistBlocked.Add(1)
+}
+
+// RecordLocalResponse 记录一次内置本地网络检测响应（独立于放行与拦截）。
+func (s *Stats) RecordLocalResponse() {
+	s.localResponses.Add(1)
 }
 
 // RecordHTTP 记录单次 HTTP 请求的最终结果（每次请求仅调用一次）。
@@ -200,6 +217,8 @@ func (s *Stats) Snapshot(policyVersion uint64, enabledDomains, enabledClients in
 		DNSRequests:          s.dnsRequests.Load(),
 		DNSAllowed:           s.dnsAllowed.Load(),
 		DNSDenied:            s.dnsDenied.Load(),
+		BlacklistBlocked:     s.blacklistBlocked.Load(),
+		LocalResponses:       s.localResponses.Load(),
 		HTTPRequests:         s.httpRequests.Load(),
 		HTTPPolicyAllowed:    s.httpPolicyAllowed.Load(),
 		HTTPAllowed:          s.httpAllowed.Load(),

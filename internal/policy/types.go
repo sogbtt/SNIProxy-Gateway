@@ -30,6 +30,7 @@ type Reason string
 const (
 	ReasonAllowed               Reason = "allowed"
 	ReasonLocalProbeResponse    Reason = "local_probe_response"
+	ReasonLocalProbeRejected    Reason = "local_probe_rejected"
 	ReasonBlacklisted           Reason = "blacklisted"
 	ReasonPolicyUninitialized   Reason = "policy_uninitialized"
 	ReasonClientEmptyWhitelist  Reason = "client_whitelist_empty"

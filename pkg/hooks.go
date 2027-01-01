@@ -21,6 +21,10 @@ type GatewayHooks interface {
 	// 禁止未命中白名单的查询转发至任何上游 DNS。
 	HandleDNS(srcAddr net.Addr, q dns.Question) (answers []dns.RR, rcode int)
 
+	// HandleLocalHTTP 在 HTTP 代理转发前处理已启用的内置本地网络检测请求（例如 Nintendo ctest）。
+	// 若已直接完成本地响应（含允许的 200 ok 或拒绝非 GET/非根路径的 403），返回 true，绝不进入上游代理。
+	HandleLocalHTTP(w http.ResponseWriter, r *http.Request, srcAddr net.Addr) (handled bool)
+
 	// BeginHTTPRequest 在 HTTP 请求入口加载单一快照并执行来源 IP 与 Host 二次校验。
 	// 若允许，返回绑定该快照与追踪元数据的 reqCtx；若拒绝，已记录拒绝统计与日志。
 	BeginHTTPRequest(ctx context.Context, srcAddr net.Addr, hostHeader string) (reqCtx context.Context, allowed bool, normalizedHost string, reason string)
