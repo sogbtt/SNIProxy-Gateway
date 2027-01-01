@@ -222,7 +222,7 @@ docker compose pull
 
 ```ini
 # 如路由器地址、网段、网关 IP 或 LAN 接口不同，请修改对应项：
-GATEWAY_IMAGE=ghcr.io/sogbtt/sniproxy-gateway:v0.1.0-beta.2
+GATEWAY_IMAGE=ghcr.io/sogbtt/sniproxy-gateway:0.1.0-beta.2
 GATEWAY_DATA_DIR=/opt/sniproxy-gateway
 OPENWRT_LAN_IFACE=br-lan
 LAN_SUBNET=192.168.1.0/24
