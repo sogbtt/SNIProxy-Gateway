@@ -9,11 +9,68 @@
 - **上游仓库**：`https://github.com/mosajjal/sniproxy`
 - **上游基线版本**：`v2.5.0`（commit `c82caf725283a61778db840fe19c0c2938f9e98d`）
 - **开发工具链**：Go `1.27.5 windows/amd64`、Git `2.56.1.windows.2`
-- **当前验收分支**：`develop`（已完成 2.1 收尾整改合并与 Docker 测试版本交付准备）
+- **当前验收分支**：`develop`（已完成 2.2 遗留整改、第三阶段完整中文 Web 管理后台、第四阶段含 UI 双架构离线 Docker 镜像 tar 与真浏览器端到端验收）
 
 ---
 
-## 二、阶段 2.2（2.1 收尾整改 + Docker 测试版本交付，当前提交）
+## 二、阶段三 & 阶段四（完整中文管理后台 + 含 UI 双架构 Docker 测试版交付，当前提交）
+
+### 2.1 提交哈希清单（已全部合入 `develop`）
+
+| 顺序 | 提交哈希 | 类型与范围 | 内容摘要 |
+|---|---|---|---|
+| 1 | `6d93e85` | `fix(deploy)` | 修正 `gw_priority` 最低 Compose 版本为 `v2.33.1`，统一 `setup-network.sh` 引用 `deployments/docker/gateway.minimal.yaml` |
+| 2 | `9a2d7fb` | `fix(build)` | 静态二进制内嵌 `time/tzdata` 并在离线 Docker 镜像层补齐 `/usr/share/zoneinfo/Asia/Shanghai`、`/usr/share/zoneinfo/UTC`、`/etc/localtime` 与 TZif 自检 |
+| 3 | `3cdae01` / `f9ec8a9` | `fix(gateway)` | 统一 `ReloadFromFile`（SIGHUP）、`MutateAndPersist` 与 `SaveForRestart` 共用 `reloadMu` 串行锁，杜绝并发热加载与后台保存导致旧配置覆盖新配置（含并发测试 `TestSerializedMutateAndReloadNoStaleOverwrite`） |
+| 4 | `60705a0` | `feat(gateway)` | 扩展 `ManagementConfig`（默认 `192.168.1.53:8088`，受信任管理来源 `allowed_cidrs` 独立于代理客户端白名单）；在 `internal/logging` 实现同域名合并统计与实时客户端活动追踪 |
+| 5 | `b7058a4` | `feat(web)` | 开发零外部 CDN/字体/脚本、单二进制 `go:embed` 内嵌的 Apple 风格响应式中文 Web UI（运行概览、域名白名单、访问日志、客户端管理、系统设置） |
+| 6 | `8cc48a8` | `feat(management)` | 实现独立管理 HTTP 服务、scrypt 密码独立存储（`auth.json` 权限 0600）、有界 HttpOnly/SameSite Session、CSRF、IP 登录限流、Linux/Windows 真实 CPU/内存监控及五大模块全部 REST API |
+| 7 | `1abc0bc` | `test(management)` | 补充管理后台安全与业务全流程自动化测试（PS5 等非受信任来源 403 拦截、首次初始化、限流 429、CSRF 403、密码修改吊销旧会话、一键精确加白不扩大通配符范围、需重启字段 409 提示、导出配置不含凭据、重启磁盘持久化） |
+| 8 | `dd2e54f` / `a879292` | `docs(deploy)` | `Dockerfile`、镜像打包工具、最简配置与 `docs/deployment-zh.md` 全面启用 8088 管理端口与受信任管理白名单说明 |
+| 9 | `e40249c` | `style(web)` | 优化中屏表格紧凑间距与溢出截断，并归档 8 张真实浏览器桌面/移动端运行截图至 `docs/screenshots/` |
+| 10 | *本次文档提交* | `docs` | 更新 `PM_REPORT.md` 与 `ROADMAP.md` |
+
+### 2.2 含完整中文 Web UI 的 Docker 测试版交付产物（本地 `dist/` 目录，commit `e40249c`）
+
+| 产物文件 | 架构 | 大小 | RepoTags | SHA-256 |
+|---|---|---|---|---|
+| `dist/sniproxy-gateway-v0.1.0-test-linux-amd64.tar` | `linux/amd64` | 17.40 MiB | `sniproxy-gateway:v0.1.0-test`, `sniproxy-gateway:v0.1.0-test-amd64` | `f9c3c0b7b65ab2fe5b0755455a8a02f685ba3e02e4887ad483cd3dfaeb3c85b8` |
+| `dist/sniproxy-gateway-v0.1.0-test-linux-arm64.tar` | `linux/arm64` | 16.25 MiB | `sniproxy-gateway:v0.1.0-test`, `sniproxy-gateway:v0.1.0-test-arm64` | `ecf1fec1b37af1fae2b82a500616fb87f27d0efde3515edac3c1e21aec637d3f` |
+| `dist/SHA256SUMS.txt` | — | 221 B | 校验清单 | — |
+
+**已在本机完成的静态完整性自检**：
+- 静态 ELF64 校验：`amd64` (`EM_X86_64`) 与 `arm64` (`EM_AARCH64`) 均无 `PT_INTERP` 动态依赖，`/sniproxy` 权限 `0755`，内嵌全部中文前端静态资源与 Go IANA `tzdata`；
+- Docker v1.2 `docker save`/`load` 格式校验：`manifest.json`、`repositories`、Config SHA256、`layer.tar` DiffID 一致，暴露端口 `53/udp`、`53/tcp`、`80/tcp`、`443/tcp`、`8088/tcp`；
+- 内置证书与时区校验：`etc/ssl/certs/ca-certificates.crt` 有效 PEM 证书包 + `usr/share/zoneinfo/Asia/Shanghai` & `etc/localtime` 有效 TZif 文件。
+
+### 2.3 真实浏览器端到端交互验收与重启持久化实测
+
+在本机编译并启动真实 `sniproxy.exe --strict-gateway`（UDP/TCP DNS `15353`、HTTP `18080`、HTTPS `18443`、管理后台 `18088`），先注入真实 DNS/HTTP/HTTPS 放行与拦截流量，随后使用真实浏览器完成全部交互验证并留存截图：
+- **桌面端（1440×900）**：完成首次密码初始化 → 验证运行概览真实指标（CPU/内存/DNS 11 次/拦截 2 次/实时日志）→ 新增域名 `docs.example.org` 即时生效 → 访问日志开启“仅看拦截 + 同域名合并统计”，对 `store.playstation.com`（3 次拦截）执行「一键精确加白」并验证暂停/恢复刷新 → 验证客户端管理真实最近活动与统计 → 验证系统设置全部区块与上游基线 `v2.5.0` → 切回白名单确认 `store.playstation.com`（精确匹配）存在并删除 `docs.example.org`；全程 **0 控制台错误**，全部 API 返回 200/201。
+- **移动端（390×844）**：侧边栏自动隐藏，顶部紧凑标题栏 + 底部 5 标签 iOS 风格 Tab Bar 正常切换，无页面级横向溢出破版。
+- **真实进程重启持久化验证**：终止并重启 `sniproxy.exe` 进程后实测：
+  - `store.playstation.com` → `NOERROR 192.168.1.53`（一键加白已持久化）；
+  - `sub.store.playstation.com` → `NXDOMAIN`（严格精确匹配，未扩大授权范围）；
+  - `docs.example.org` → `NXDOMAIN`（删除已持久化）；
+  - `POST /api/v1/auth/login` 使用已设置密码 → `HTTP 200 authenticated=true`（`auth.json` 持久化正常）。
+- **已归档真实运行截图（`docs/screenshots/`）**：
+  - `01-overview-desktop.png`、`02-domains-desktop.png`、`03-logs-desktop.png`、`04-clients-desktop.png`、`05-settings-desktop.png`、`05b-settings-desktop-bottom.png`、`06-overview-mobile.png`、`07-logs-mobile.png`
+
+### 2.4 最新全量自动化测试与 `-race` 竞态检测原始结果
+```text
+=== ALL INTERNAL + MANAGEMENT + E2E + RACE ===
+ok  	github.com/mosajjal/sniproxy/v2/internal/gateway	1.217s
+ok  	github.com/mosajjal/sniproxy/v2/internal/logging	1.078s
+ok  	github.com/mosajjal/sniproxy/v2/internal/management	5.480s
+ok  	github.com/mosajjal/sniproxy/v2/internal/policy	1.042s
+ok  	github.com/mosajjal/sniproxy/v2/tests	3.239s
+ok  	github.com/mosajjal/sniproxy/v2/cmd/sniproxy	1.061s
+RACE_EXIT=0
+```
+
+---
+
+## 三、阶段 2.2（前期核心收尾与首版无 UI 镜像记录）
 
 ### 2.2.1 新增提交哈希清单（已全部合入 `develop`）
 
@@ -191,9 +248,9 @@ BUILD_EXIT=linux/amd64:0,linux/arm64:0,windows/amd64:0
 
 当前开发机为无 Docker 的 Windows 环境，以下项目**均如实标记为「待验证」**：
 
-1. **待验证**：在真实 OpenWrt Docker 宿主机上执行 `docker load -i sniproxy-gateway-v0.1.0-test-linux-<arch>.tar` 实际导入镜像并拉起容器（本机已完成 Docker v1.2 tar 结构、DiffID、ELF 静态链接头及内置 CA 证书包的静态校验）。
-2. **待验证**：Docker Engine / Compose 在 OpenWrt 24.10.0 实际创建 `00_gw_egress_bridge` 与 `99_gw_lan_macvlan`（确认无 Macvlan IPAM 冲突）及 `gw_priority` 覆盖文件（Docker >= 28.0 / Compose >= v2.33）生效情况。
+1. **待验证**：在真实 OpenWrt Docker 宿主机上执行 `docker load -i sniproxy-gateway-v0.1.0-test-linux-<arch>.tar` 实际导入含 Web UI 镜像并拉起容器（本机已完成 Docker v1.2 tar 结构、DiffID、ELF 静态链接头、内置 Mozilla CA 与 `Asia/Shanghai` TZif 的静态校验）。
+2. **待验证**：Docker Engine / Compose 在 OpenWrt 24.10.0 实际创建 `00_gw_egress_bridge` 与 `99_gw_lan_macvlan`（确认无 Macvlan IPAM 冲突）及 `gw_priority` 覆盖文件（Docker >= 28.0 / Compose >= v2.33.1）生效情况。
 3. **待验证**：在真实 `scratch` 容器运行环境下执行 `deployments/openwrt/verify-network.sh`，通过 `nsenter` 或 `/proc/<PID>/net/route` 实测确认内核默认路由指向 `172.28.0.1` 且 LAN 客户端回包走 Macvlan。
 4. **待验证**：OpenWrt 宿主机 `dnsmasq (53)`、`LuCI (80/443)` 零端口冲突，及与 MOMO / sing-box 透明代理长期共存时无 DNS 劫持/代理回环。
-5. **待验证**：真实 PS5 设备接入隔离网关后的客户端真实源 IP 识别（`192.168.1.99`）、白名单放行、非白名单阻断、宿主机抓包 DNS 零外泄、公网 GitHub 下载重定向/断点续传及容器停止后断网回归。
+5. **待验证**：真实 PS5 设备接入隔离网关后的客户端真实源 IP 识别（`192.168.1.99`）、PS5 访问管理口 `192.168.1.53:8088` 被 403 拒绝、局域网电脑/手机访问 `http://192.168.1.53:8088` 正常管控、白名单放行、非白名单阻断、宿主机抓包 DNS 零外泄、公网 GitHub 下载重定向/断点续传及容器停止后断网回归。
 6. **待验证**：Linux 容器内发送 `SIGHUP`（`docker kill -s HUP sniproxy-gateway`）触发热重载及重启字段告警日志实测。

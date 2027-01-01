@@ -34,24 +34,24 @@
 
 ---
 
-## 第三阶段：中文 Web 管理后台（待第二阶段验收后启动）
+## 第三阶段：中文 Web 管理后台（已完成，待 PM 验收）
 
-- [ ] 轻量级单二进制内嵌 Apple 风格响应式中文 Web UI（电脑 + 手机适配）
-- [ ] 身份认证（密码哈希 + Session Cookie + 登录限流）
-- [ ] 运行概览（服务状态、CPU/内存占用、DNS/代理放行拦截计数、活动连接）
-- [ ] 域名白名单 CRUD、分组备注、单条启停、批量导入导出、即时热生效
-- [ ] 访问日志检索、过滤、清理及从日志一键加入白名单
-- [ ] 客户端白名单管理（IP/CIDR、设备名称备注、启停）
-- [ ] 系统设置（上游 DNS、日志保留周期、配置备份恢复、修改密码、版本信息）
+- [x] 轻量级单二进制内嵌 Apple 风格响应式中文 Web UI（电脑 + 手机自适应，零外部 CDN）
+- [x] 身份认证（scrypt 密码哈希独立存储 + HttpOnly Session Cookie + CSRF + 登录限流 + 受信任管理来源隔离）
+- [x] 运行概览（服务状态、真实 CPU/内存占用、DNS/代理放行拦截与上游失败计数、活动连接、最近日志）
+- [x] 域名白名单 CRUD、分组备注、单条启停、批量导入导出、即时热生效并原子持久化
+- [x] 访问日志实时刷新/暂停、仅看拦截、多维筛选、同域名合并统计、清空及一键精确加白
+- [x] 客户端白名单管理（IP/CIDR、设备名称备注、启停、最近活动时间与访问统计）
+- [x] 系统设置（上游 DNS/SOCKS5、拒答码/IPv6/QUIC、日志保留与需重启字段提示、配置备份恢复、修改密码、版本与上游基线）
 
 ---
 
-## 第四阶段：容器化构建与 CI/CD
+## 第四阶段：容器化构建与离线测试版交付（已完成测试版交付，待真机部署验证）
 
-- [ ] 优化多阶段 `Dockerfile`（兼容 Go 1.26/1.27，支持 `linux/amd64`、`linux/arm64`）
-- [ ] 完善 `docker-compose.yml` 与 OpenWrt 实机部署脚本
-- [ ] 建立 GitHub Actions 自动测试与多架构镜像构建发布流程
-- [ ] 输出 `CHANGELOG.md`、`docs/upstream-sync.md`、`docs/deployment.md`、`docs/development.md`
+- [x] 优化多阶段 `Dockerfile`（兼容 Go 1.27，支持 `linux/amd64`、`linux/arm64`，内置 CA 与时区）
+- [x] 完善 `deployments/docker/docker-compose.yml`、`docker-compose.gw-priority.yml`、`gateway.minimal.yaml`、`docs/deployment-zh.md` 与 OpenWrt 脚本
+- [x] 构建并自检离线可导入 `linux/amd64` 与 `linux/arm64` Docker 镜像 `.tar` 包（`dist/`）
+- [ ] 待后续发布阶段：配置 GitHub Actions 自动多架构构建、输出 `CHANGELOG.md` 与 `docs/upstream-sync.md`
 
 ---
 
