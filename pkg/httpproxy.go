@@ -242,9 +242,12 @@ func handle80(c *Config, l zerolog.Logger, transport *http.Transport) http.Handl
 		outReq.RequestURI = ""
 
 		// Forward request to origin server
-		resp, err := transport.RoundTrip(outReq)
+		var resp *http.Response
 		if strict {
+			resp, err = c.GatewayHooks.RoundTripHTTP(reqCtx, outReq)
 			c.GatewayHooks.CompleteHTTPRequest(reqCtx, err)
+		} else {
+			resp, err = transport.RoundTrip(outReq)
 		}
 		if err != nil {
 			l.Error().Err(err).Str("host", r.Host).Msg("failed to forward HTTP request")

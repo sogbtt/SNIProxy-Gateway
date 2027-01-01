@@ -3,6 +3,7 @@ package sniproxy
 import (
 	"context"
 	"net"
+	"net/http"
 
 	"github.com/miekg/dns"
 )
@@ -23,6 +24,10 @@ type GatewayHooks interface {
 	// BeginHTTPRequest 在 HTTP 请求入口加载单一快照并执行来源 IP 与 Host 二次校验。
 	// 若允许，返回绑定该快照与追踪元数据的 reqCtx；若拒绝，已记录拒绝统计与日志。
 	BeginHTTPRequest(ctx context.Context, srcAddr net.Addr, hostHeader string) (reqCtx context.Context, allowed bool, normalizedHost string, reason string)
+
+	// RoundTripHTTP 使用 reqCtx 绑定的同版本 RuntimeState 专属 HTTP Transport 执行转发，
+	// 确保不同配置版本之间绝不复用旧版本的 Keep-Alive 连接池，且始终使用同版本上游 DNS/SOCKS5/策略。
+	RoundTripHTTP(reqCtx context.Context, req *http.Request) (*http.Response, error)
 
 	// DialHTTPUpstream 在严格模式下接管 HTTP 出站拨号：
 	// 使用 reqCtx 绑定的同版本上游 DNS 解析、校验非公网目标并经同版本 Dialer 建连。

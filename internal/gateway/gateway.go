@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/http/httptrace"
 	"net/netip"
 	"net/url"
@@ -25,8 +26,9 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-// RuntimeState 是单一不可变运行时快照，将配置、策略快照、独立上游 DNS 客户端与出站拨号器
-// 绑定在同一个版本号下，通过单一 atomic.Pointer 原子切换，确保同一条请求绝不混用新旧配置。
+// RuntimeState 是单一不可变运行时快照，将配置、策略快照、独立上游 DNS 客户端、出站拨号器
+// 与专属 HTTP 连接池绑定在同一个版本号下，通过单一 atomic.Pointer 原子切换，
+// 确保同一条请求绝不混用新旧配置，且不同配置版本之间绝不跨版本复用 HTTP Keep-Alive 连接池。
 type RuntimeState struct {
 	Version          uint64
 	LoadedAt         time.Time
@@ -37,6 +39,7 @@ type RuntimeState struct {
 	PreferredVersion string
 	Dialer           proxy.Dialer
 	UseSOCKS5        bool
+	HTTPTransport    *http.Transport
 }
 
 type httpReqContextKey struct{}
@@ -328,7 +331,7 @@ func (g *Gateway) compileRuntimeState(cfg *Config, baseCfg *sniproxy.Config) (*R
 	if err != nil {
 		return nil, fmt.Errorf("failed to compile policy snapshot: %w", err)
 	}
-	return &RuntimeState{
+	st := &RuntimeState{
 		Version:          snap.Version(),
 		LoadedAt:         time.Now().UTC(),
 		Config:           cfg.Clone(),
@@ -338,7 +341,19 @@ func (g *Gateway) compileRuntimeState(cfg *Config, baseCfg *sniproxy.Config) (*R
 		PreferredVersion: cfg.ToPreferredVersion(),
 		Dialer:           dialer,
 		UseSOCKS5:        useSOCKS5,
-	}, nil
+	}
+	// 每个 RuntimeState 持有专属 HTTP Transport：同版本内可复用 Keep-Alive 连接池，
+	// 热更新后切换至全新 Transport 并立即关闭旧版本空闲连接，杜绝跨配置版本复用旧上游/旧策略连接。
+	st.HTTPTransport = &http.Transport{
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 10,
+		MaxConnsPerHost:     0,
+		IdleConnTimeout:     90 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return g.dialHTTPWithRuntime(ctx, st, network, addr)
+		},
+	}
+	return st, nil
 }
 
 // SNIProxyConfig 返回已挂载严格 GatewayHooks 的底层 sniproxy.Config。
@@ -384,8 +399,11 @@ func (g *Gateway) StatsSnapshot() StatsSnapshot {
 	return g.stats.Snapshot(ver, domains, clients)
 }
 
-// Close 释放日志等资源。
+// Close 释放日志句柄并关闭当前 HTTP 连接池中的空闲连接。
 func (g *Gateway) Close() error {
+	if st := g.state.Load(); st != nil && st.HTTPTransport != nil {
+		st.HTTPTransport.CloseIdleConnections()
+	}
 	if g.logStore != nil {
 		return g.logStore.Close()
 	}
@@ -441,9 +459,13 @@ func (g *Gateway) ApplyConfig(newCfg *Config) error {
 		return err
 	}
 
-	// 单一原子切换 RuntimeState（并同步更新 policyEngine 指向同一不可变快照）
-	g.state.Store(nextState)
+	// 单一原子切换 RuntimeState（并同步更新 policyEngine 指向同一不可变快照），
+	// 切换完成后主动回收上一版本 HTTP Transport 的空闲连接，避免残留旧连接占用资源。
+	prevState := g.state.Swap(nextState)
 	g.policyEngine.StoreSnapshot(nextState.Policy)
+	if prevState != nil && prevState.HTTPTransport != nil {
+		prevState.HTTPTransport.CloseIdleConnections()
+	}
 	if g.logStore != nil {
 		g.logStore.SetRetention(cp.Logging.RetentionDuration())
 	}
@@ -677,6 +699,23 @@ func (g *Gateway) BeginHTTPRequest(ctx context.Context, srcAddr net.Addr, hostHe
 	return reqCtx, true, dec.NormalizedDomain, string(policy.ReasonAllowed)
 }
 
+// RoundTripHTTP 使用本请求绑定的同版本 RuntimeState 专属 HTTP Transport 执行转发，
+// 确保不同配置版本之间完全隔离 HTTP 连接池。
+func (g *Gateway) RoundTripHTTP(reqCtx context.Context, req *http.Request) (*http.Response, error) {
+	reqState, _ := reqCtx.Value(httpReqContextKey{}).(*httpRequestState)
+	var st *RuntimeState
+	if reqState != nil {
+		st = reqState.runtime
+	}
+	if st == nil {
+		st = g.state.Load()
+	}
+	if st == nil || st.HTTPTransport == nil {
+		return nil, errors.New("strict gateway HTTP transport is not initialized")
+	}
+	return st.HTTPTransport.RoundTrip(req)
+}
+
 // DialHTTPUpstream 使用请求上下文绑定的同版本 RuntimeState 完成独立上游解析、非公网目标拦截与拨号。
 func (g *Gateway) DialHTTPUpstream(ctx context.Context, network, addr string) (net.Conn, error) {
 	reqState, _ := ctx.Value(httpReqContextKey{}).(*httpRequestState)
@@ -687,6 +726,11 @@ func (g *Gateway) DialHTTPUpstream(ctx context.Context, network, addr string) (n
 	if st == nil {
 		st = g.state.Load()
 	}
+	return g.dialHTTPWithRuntime(ctx, st, network, addr)
+}
+
+func (g *Gateway) dialHTTPWithRuntime(ctx context.Context, st *RuntimeState, _ string, addr string) (net.Conn, error) {
+	reqState, _ := ctx.Value(httpReqContextKey{}).(*httpRequestState)
 	if st == nil || st.Policy == nil || st.UpstreamClient.Resolver == nil {
 		return nil, errors.New("strict gateway runtime state is not initialized")
 	}

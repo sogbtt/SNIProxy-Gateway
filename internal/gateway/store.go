@@ -127,8 +127,11 @@ func (g *Gateway) ApplyAndPersist(newCfg *Config) error {
 		}
 	}
 
-	g.state.Store(nextState)
+	prevState := g.state.Swap(nextState)
 	g.policyEngine.StoreSnapshot(nextState.Policy)
+	if prevState != nil && prevState.HTTPTransport != nil {
+		prevState.HTTPTransport.CloseIdleConnections()
+	}
 	if g.logStore != nil {
 		g.logStore.SetRetention(cp.Logging.RetentionDuration())
 	}

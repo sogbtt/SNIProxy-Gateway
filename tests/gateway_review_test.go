@@ -776,6 +776,138 @@ func TestReview_HTTPKeepAliveAndHTTPSFailureMetricsAccuracy(t *testing.T) {
 	}
 }
 
+// 8. 验证 HTTP 连接池严格按配置版本隔离：同版本允许 Keep-Alive 复用，
+//    配置热更新后必须切换到新版本 Transport，绝不跨版本复用旧上游或绕过新策略/私网拦截。
+func TestReview_HTTPPoolIsolatedAcrossConfigVersions(t *testing.T) {
+	backendA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("pool-v1-backend-A"))
+	}))
+	defer backendA.Close()
+
+	backendB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("pool-v2-backend-B"))
+	}))
+	defer backendB.Close()
+
+	startDNS := func(ip string) (string, func()) {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket failed: %v", err)
+		}
+		mux := dns.NewServeMux()
+		mux.HandleFunc(".", func(w dns.ResponseWriter, r *dns.Msg) {
+			m := new(dns.Msg).SetReply(r)
+			if len(r.Question) > 0 && r.Question[0].Qtype == dns.TypeA {
+				m.Answer = append(m.Answer, &dns.A{
+					Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 5},
+					A:   net.ParseIP(ip).To4(),
+				})
+			}
+			_ = w.WriteMsg(m)
+		})
+		srv := &dns.Server{PacketConn: pc, Handler: mux}
+		go func() { _ = srv.ActivateAndServe() }()
+		return pc.LocalAddr().String(), func() { _ = srv.Shutdown() }
+	}
+
+	dnsA, stopA := startDNS("140.82.121.31")
+	defer stopA()
+	dnsB, stopB := startDNS("140.82.121.32")
+	defer stopB()
+	dnsPrivate, stopPriv := startDNS("192.168.1.1")
+	defer stopPriv()
+
+	dialer := newMappedLocalDialer()
+	dialer.Map("140.82.121.31", strings.TrimPrefix(backendA.URL, "http://"))
+	dialer.Map("140.82.121.32", strings.TrimPrefix(backendB.URL, "http://"))
+
+	makeCfg := func(dnsAddr string) *gateway.Config {
+		c := baseStrictConfig()
+		c.Network.UpstreamDNS = "udp://" + dnsAddr
+		c.Domains = []policy.DomainRule{
+			{ID: "app", Pattern: "app.example.com", MatchType: policy.MatchExact, Enabled: true},
+		}
+		return c
+	}
+
+	gw, err := gateway.New(makeCfg(dnsA), gateway.WithDialerOverride(dialer))
+	if err != nil {
+		t.Fatalf("gateway.New failed: %v", err)
+	}
+	defer func() { _ = gw.Close() }()
+
+	httpProxy := httptest.NewServer(sniproxy.NewHTTPHandler(gw.SNIProxyConfig(), zerolog.Nop(), nil))
+	defer httpProxy.Close()
+
+	// 保持 Keep-Alive 开启的同一客户端，模拟真实长连接场景
+	cli := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:        10,
+			MaxIdleConnsPerHost: 10,
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, strings.TrimPrefix(httpProxy.URL, "http://"))
+			},
+		},
+	}
+	defer cli.CloseIdleConnections()
+
+	// 版本 v1：连续两次请求命中 backendA，且同版本内复用 1 条连接（DialCount == 1）
+	for i := 0; i < 2; i++ {
+		resp, err := cli.Get("http://app.example.com/")
+		if err != nil {
+			t.Fatalf("v1 req #%d failed: %v", i, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != "pool-v1-backend-A" {
+			t.Fatalf("v1 req #%d unexpected response: status=%d body=%q", i, resp.StatusCode, string(body))
+		}
+	}
+	if d := dialer.DialCount(); d != 1 {
+		t.Fatalf("within v1 expected 1 dial (keep-alive reuse), got %d", d)
+	}
+
+	// 热更新到版本 v2（切换上游 DNS -> backendB）：绝不能复用 v1 连往 backendA 的空闲连接！
+	if err := gw.ApplyConfig(makeCfg(dnsB)); err != nil {
+		t.Fatalf("ApplyConfig v2 failed: %v", err)
+	}
+	respV2, err := cli.Get("http://app.example.com/")
+	if err != nil {
+		t.Fatalf("v2 req failed: %v", err)
+	}
+	bodyV2, _ := io.ReadAll(respV2.Body)
+	_ = respV2.Body.Close()
+	if respV2.StatusCode != http.StatusOK || string(bodyV2) != "pool-v2-backend-B" {
+		t.Fatalf("after v2 reload expected pool-v2-backend-B (no cross-version pool reuse), got status=%d body=%q", respV2.StatusCode, string(bodyV2))
+	}
+	if d := dialer.DialCount(); d != 2 {
+		t.Fatalf("v2 reload must create a fresh dial (count=2), got %d", d)
+	}
+
+	// 热更新到版本 v3（上游返回私网 192.168.1.1）：绝不能复用 v2 连接绕过私网拦截！
+	if err := gw.ApplyConfig(makeCfg(dnsPrivate)); err != nil {
+		t.Fatalf("ApplyConfig v3 failed: %v", err)
+	}
+	respV3, err := cli.Get("http://app.example.com/")
+	if err != nil {
+		t.Fatalf("v3 req transport error: %v", err)
+	}
+	_ = respV3.Body.Close()
+	if respV3.StatusCode != http.StatusBadGateway {
+		t.Fatalf("v3 private target must be blocked with 502 (no cross-version pool reuse), got %d", respV3.StatusCode)
+	}
+	if d := dialer.DialCount(); d != 2 {
+		t.Fatalf("v3 private target must not dial upstream (dial count must stay 2), got %d", d)
+	}
+	privLogs := gw.LogStore().Query(logging.Filter{Protocol: "http", Reason: policy.ReasonPrivateTargetBlocked})
+	if len(privLogs) == 0 {
+		t.Fatalf("expected private_target_blocked log entry in v3")
+	}
+}
+
 func waitForActiveZero(t *testing.T, gw *gateway.Gateway) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
