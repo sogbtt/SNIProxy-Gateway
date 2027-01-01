@@ -56,7 +56,7 @@ flowchart LR
 
 ### 3.1 新旧版本 Docker 默认路由控制策略
 
-1. **Docker Engine 27+ / Compose v2.29+（显式 `gw_priority`，推荐）**：
+1. **Docker Engine >= 28.0.0（API >= 1.48）且 Docker Compose >= v2.33.0（显式 `gw_priority`，推荐）**：
    - 使用 [docker-compose.yml](file:///f:/Codex/Gemini/SNIProxy-Gateway/deployments/docker/docker-compose.yml) 叠加 [docker-compose.gw-priority.yml](file:///f:/Codex/Gemini/SNIProxy-Gateway/deployments/docker/docker-compose.gw-priority.yml)：
      - `00_gw_egress_bridge`：`gw_priority: 100`（明确设为默认出口）
      - `99_gw_lan_macvlan`：`gw_priority: 0`（明确不承担默认出口）
