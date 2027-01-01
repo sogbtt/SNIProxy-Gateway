@@ -1,0 +1,71 @@
+# SNIProxy-Gateway 单容器 Macvlan + Bridge 双网卡部署模板
+#
+# 持久化目录约定（可通过 .env 中的 GATEWAY_DATA_DIR 修改）：
+#   配置目录: ${GATEWAY_DATA_DIR:-/opt/sniproxy-gateway}/config  -> /etc/sniproxy-gateway
+#   日志目录: ${GATEWAY_DATA_DIR:-/opt/sniproxy-gateway}/logs    -> /var/log/sniproxy-gateway
+#
+# 默认路由说明：
+# - Docker Engine >= 28.0.0 且 Docker Compose >= v2.33.1（支持 gw_priority）：
+#     推荐叠加 docker-compose.gw-priority.yml 显式指定 Bridge 为默认出口：
+#       docker compose -f docker-compose.yml -f docker-compose.gw-priority.yml up -d
+# - Docker Compose < v2.33.1（不支持 gw_priority）：
+#     直接使用本文件（00_gw_egress_bridge 字典序排在 99_gw_lan_macvlan 之前），
+#     启动后请通过内核路由表验证默认路由指向 EGRESS_BRIDGE_GATEWAY（默认 172.28.0.1）。
+
+services:
+  sniproxy-gateway:
+    image: ${GATEWAY_IMAGE:-ghcr.io/sogbtt/sniproxy-gateway:v0.1.0-beta.1}
+    container_name: sniproxy-gateway
+    restart: unless-stopped
+    # 严格白名单模式（Fail-Closed）：配置缺失或错误时直接退出，绝不回退为开放代理
+    command:
+      - "--strict-gateway"
+      - "--gateway-config"
+      - "/etc/sniproxy-gateway/gateway.yaml"
+    environment:
+      - NO_COLOR=true
+      - TZ=Asia/Shanghai
+    volumes:
+      - ${GATEWAY_DATA_DIR:-/opt/sniproxy-gateway}/config:/etc/sniproxy-gateway
+      - ${GATEWAY_DATA_DIR:-/opt/sniproxy-gateway}/logs:/var/log/sniproxy-gateway
+    # 不向宿主机映射任何端口，避免与 OpenWrt dnsmasq(53) / LuCI(80/443) 冲突
+    networks:
+      00_gw_egress_bridge:
+        ipv4_address: ${EGRESS_BRIDGE_IP:-172.28.0.10}
+      99_gw_lan_macvlan:
+        ipv4_address: ${LAN_GATEWAY_IP:-192.168.1.53}
+    # 轻量化资源上限，降低软路由 CPU 与内存占用
+    mem_limit: 128m
+    cpus: "0.50"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+networks:
+  # 网卡 1（默认出网）：用于访问公网上游 DNS、目标服务器及可选的宿主机 SOCKS5 代理
+  00_gw_egress_bridge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${EGRESS_BRIDGE_SUBNET:-172.28.0.0/24}
+          gateway: ${EGRESS_BRIDGE_GATEWAY:-172.28.0.1}
+
+  # 网卡 2（LAN 入口）：独立局域网 IP，保留受控设备真实来源 IP
+  # ip_range 已收窄至单个预留 IP (/32)，避免与局域网 DHCP 冲突
+  99_gw_lan_macvlan:
+    driver: macvlan
+    driver_opts:
+      parent: ${OPENWRT_LAN_IFACE:-br-lan}
+    ipam:
+      config:
+        - subnet: ${LAN_SUBNET:-192.168.1.0/24}
+          ip_range: ${LAN_GATEWAY_IP:-192.168.1.53}/32
+          gateway: ${LAN_ROUTER_IP:-192.168.1.1}

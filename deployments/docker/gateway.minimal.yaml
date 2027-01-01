@@ -1,0 +1,77 @@
+# SNIProxy-Gateway 最简可运行配置（严格白名单 / 默认拒绝）
+# 宿主机建议路径：/opt/sniproxy-gateway/config/gateway.yaml
+# 容器内挂载路径：/etc/sniproxy-gateway/gateway.yaml
+# 修改后可热重载：docker kill -s HUP sniproxy-gateway（仅白名单/客户端/上游DNS/日志等级支持热更新）
+
+mode: strict
+
+network:
+  # 本隔离网关在局域网中的独立 IP（需位于 OpenWrt DHCP 地址池之外）
+  gateway_ipv4: "192.168.1.53"
+
+  # 显式绑定到 Macvlan 局域网入口 IP
+  bind_dns_udp: "192.168.1.53:53"
+  bind_dns_tcp: "192.168.1.53:53"
+  bind_http: "192.168.1.53:80"
+  bind_https: "192.168.1.53:443"
+
+  # 推荐 ipv4_only，防止 IPv6 旁路或 AAAA 超时
+  ip_mode: "ipv4_only"
+
+  # 独立上游 DNS（仅用于解析白名单域名连接公网源站，严禁指向 192.168.1.53）
+  # 直连示例：https://dns.alidns.com/dns-query 或 udp://223.5.5.5:53
+  upstream_dns: "https://dns.alidns.com/dns-query"
+
+  # 如需经 OpenWrt 宿主机 MOMO SOCKS5 出网，取消下方注释并替换为实际端口：
+  # 注意：启用 upstream_dns_over_socks5: true 时，upstream_dns 必须使用 tcp:// / tls:// / https://（禁 udp/quic）
+  # upstream_socks5: "socks5://172.28.0.1:7890"
+  # upstream_dns_over_socks5: true
+
+dns:
+  reject_rcode: "NXDOMAIN"
+  answer_ttl: 60
+  suppress_quic_dns: true
+
+logging:
+  level: "info"
+  max_entries: 10000
+  retention_days: 7
+  access_log_file: "/var/log/sniproxy-gateway/access.jsonl"
+  max_file_mb: 10
+
+# 内置中文 Web 管理后台（独立端口，仅允许受信任管理设备访问，独立于代理 clients 白名单）
+management:
+  enabled: true
+  bind: "192.168.1.53:8088"
+  auth_file: "/etc/sniproxy-gateway/auth.json"
+  # 仅填写管理电脑/手机的固定 IP（请勿将受控设备如 192.168.1.99 加入此处）
+  allowed_cidrs:
+    - "192.168.1.100/32"
+    - "127.0.0.1/32"
+  session_ttl_hours: 12
+
+# 允许使用本网关的局域网设备白名单（为空时拒绝所有设备）
+clients:
+  - id: "ps5"
+    name: "PS5"
+    cidr: "192.168.1.99"
+    enabled: true
+
+# 域名白名单（DNS / HTTP / HTTPS 共用；为空时拒绝所有域名）
+domains:
+  - id: "github-apex"
+    pattern: "github.com"
+    match_type: "exact"
+    enabled: true
+  - id: "github-sub"
+    pattern: "*.github.com"
+    match_type: "wildcard"
+    enabled: true
+  - id: "github-cdn"
+    pattern: "*.githubusercontent.com"
+    match_type: "wildcard"
+    enabled: true
+  - id: "github-assets"
+    pattern: "*.githubassets.com"
+    match_type: "wildcard"
+    enabled: true

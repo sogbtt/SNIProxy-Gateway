@@ -173,6 +173,8 @@ func main() {
 	}
 	flags := cmd.Flags()
 	config := flags.StringP("config", "c", "", "path to YAML configuration file")
+	strictGateway := flags.Bool("strict-gateway", false, "run in strict fail-closed whitelist gateway mode (never falls back to open proxy)")
+	gatewayConfig := flags.String("gateway-config", "", "path to strict gateway YAML configuration file (implies --strict-gateway)")
 	_ = flags.Bool("defaultconfig", false, "write the default config yaml file to stdout")
 	prof := flags.String("prof", "", "enable profiling. can be one of: [cpu, mem, block, mutex, trace, threadcreate, goroutine, goroutineleak, clock]")
 	_ = flags.BoolP("version", "v", false, "show version info and exit")
@@ -194,6 +196,14 @@ func main() {
 	ret := enableProfile(*prof)
 	if ret != nil {
 		defer ret.Stop()
+	}
+
+	if isStrict, gwCfgPath := resolveStrictMode(*strictGateway, *gatewayConfig); isStrict {
+		if err := runStrictGateway(gwCfgPath, *prof); err != nil {
+			logger.Error().Err(err).Msg("strict gateway exited with error")
+			os.Exit(1)
+		}
+		return
 	}
 
 	k := koanf.New(".")

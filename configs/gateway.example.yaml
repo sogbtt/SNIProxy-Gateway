@@ -1,0 +1,106 @@
+# SNIProxy-Gateway 严格白名单隔离网关配置示例
+# 启动方式：sniproxy --strict-gateway --gateway-config configs/gateway.example.yaml
+#
+# 安全约定（Fail-Closed）：
+# 1. mode 必须为 strict，初始化失败时程序直接退出，不会回退为原版开放代理。
+# 2. clients 或 domains 为空（或全部 enabled: false）时，默认拒绝全部请求。
+# 3. 非白名单域名一律在本地返回 NXDOMAIN/REFUSED，严禁向上游 DNS 转发查询。
+# 4. 默认禁止代理访问本机、局域网 RFC1918、Link-Local、CGNAT 及网关自身地址。
+
+mode: strict
+
+network:
+  # 本网关在局域网中的独立 IP（白名单域名 DNS A 记录将返回此地址）
+  # 严格模式禁止自动探测公网 IP，必须显式填写
+  gateway_ipv4: "192.168.1.53"
+  gateway_ipv6: ""
+
+  # 建议在单容器独立 IP 环境下绑定网关 IP 或 0.0.0.0
+  bind_dns_udp: "0.0.0.0:53"
+  bind_dns_tcp: "0.0.0.0:53"
+  bind_http: "0.0.0.0:80"
+  bind_https: "0.0.0.0:443"
+
+  # Macvlan + Bridge 双网卡部署时，可指定 Bridge 侧接口名作为出站源接口（留空由容器默认路由决定）
+  outbound_interface: ""
+
+  # IP 协议行为控制：ipv4_only | ipv4_preferred | ipv6_preferred | ipv6_only | any
+  # 推荐 ipv4_only，可避免局域网 IPv6 旁路或 AAAA 导致的连接超时
+  ip_mode: "ipv4_only"
+
+  # 独立上游 DNS（仅用于解析白名单域名连接真实互联网服务器，严禁指向本网关自身）
+  # 示例：https://dns.alidns.com/dns-query | tcp-tls://1.1.1.1:853 | udp://223.5.5.5:53
+  upstream_dns: "udp://223.5.5.5:53"
+
+  # 可选：若需经 OpenWrt 宿主机 MOMO/sing-box 出网，可通过 Bridge 网关访问其 SOCKS5 混合端口
+  # 例如：socks5://172.28.0.1:7890
+  upstream_socks5: ""
+  upstream_dns_over_socks5: false
+
+dns:
+  # 非白名单域名的本地拒答码：NXDOMAIN 或 REFUSED
+  reject_rcode: "NXDOMAIN"
+  # 白名单域名解析应答 TTL（秒）
+  answer_ttl: 60
+  # 抑制 HTTPS(65) / SVCB(64) 记录，防止客户端尝试 QUIC (UDP 443) 或 ECH 绕过 SNI 校验
+  suppress_quic_dns: true
+
+logging:
+  level: "info"
+  # 内存环形访问日志最大条数，避免占满软路由内存
+  max_entries: 10000
+  # 日志保留天数
+  retention_days: 7
+  # 可选：JSONL 审计日志落盘路径（留空仅保存在内存环形缓冲）
+  access_log_file: ""
+  # 单日志文件滚动上限（MB），最多保留当前文件 + .1 备份
+  max_file_mb: 10
+
+# 内置中文 Web 管理后台配置（独立于代理客户端 clients 白名单，避免受限设备访问）
+management:
+  enabled: true
+  bind: "192.168.1.53:8088"
+  auth_file: "/etc/sniproxy-gateway/auth.json"
+  allowed_cidrs:
+    - "192.168.1.100/32"
+    - "127.0.0.1/32"
+  session_ttl_hours: 12
+
+# 允许使用本隔离网关的局域网设备白名单（支持单 IP 或 CIDR）
+clients:
+  - id: "ps5-main"
+    name: "客厅 PS5"
+    cidr: "192.168.1.99"
+    enabled: true
+    note: "主隔离测试设备"
+
+# 域名白名单（DNS / HTTP / HTTPS 共用同一份白名单）
+# match_type 支持：
+#   exact    - 精确匹配完整域名
+#   wildcard - 严格按点号标签边界匹配子域名（如 *.github.com 不匹配 evil-github.com）
+domains:
+  - id: "github-apex"
+    pattern: "github.com"
+    match_type: "exact"
+    enabled: true
+    group: "GitHub"
+    note: "GitHub 主站"
+  - id: "github-sub"
+    pattern: "*.github.com"
+    match_type: "wildcard"
+    enabled: true
+    group: "GitHub"
+    note: "GitHub 子域名（含 API / Release）"
+  - id: "github-usercontent"
+    pattern: "*.githubusercontent.com"
+    match_type: "wildcard"
+    include_apex: false
+    enabled: true
+    group: "GitHub"
+    note: "GitHub 下载与重定向内容域名"
+  - id: "github-assets"
+    pattern: "*.githubassets.com"
+    match_type: "wildcard"
+    enabled: true
+    group: "GitHub"
+    note: "GitHub 静态资源"

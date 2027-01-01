@@ -179,6 +179,16 @@ func processQuestion(c *Config, l zerolog.Logger, q dns.Question, decision acl.D
 	return []dns.RR{}, nil
 }
 
+// LookupDomain 根据配置的 IP 版本偏好通过上游 DNS 解析域名并返回目标 IP。
+func (dnsc DNSClient) LookupDomain(domain string, version string) (netip.Addr, error) {
+	return dnsc.lookupDomain(domain, version)
+}
+
+// PickSrcAddr 根据 IP 版本偏好从绑定接口的地址列表中选择一个源地址。
+func (c *Config) PickSrcAddr(version string) net.IP {
+	return c.pickSrcAddr(version)
+}
+
 // lookupDomain looks up a domain name and returns the IP address.
 // version specifies the IP version preference using the IPVersion constants.
 func (dnsc DNSClient) lookupDomain(domain string, version string) (netip.Addr, error) {
@@ -265,6 +275,11 @@ func (dnsc DNSClient) lookupDomain6WithDepth(domain string, depth int) (netip.Ad
 	return netip.IPv6Unspecified(), fmt.Errorf("unknown DNS record type %s for %s", dns.TypeToString[rAddrDNS[0].Header().Rrtype], domain)
 }
 
+// NewDNSHandler 返回可复用的 DNS 处理器（供服务端启动与自动化测试使用）。
+func NewDNSHandler(c *Config, l zerolog.Logger) dns.HandlerFunc {
+	return handleDNS(c, l)
+}
+
 func handleDNS(c *Config, l zerolog.Logger) dns.HandlerFunc {
 	return func(w dns.ResponseWriter, r *dns.Msg) {
 		m := new(dns.Msg)
@@ -273,6 +288,31 @@ func handleDNS(c *Config, l zerolog.Logger) dns.HandlerFunc {
 
 		if r.Opcode != dns.OpcodeQuery {
 			m.SetRcode(r, dns.RcodeNotImplemented)
+			if err := w.WriteMsg(m); err != nil {
+				l.Error().Err(err).Msg("failed to write DNS response")
+			}
+			return
+		}
+
+		// 严格白名单模式由 GatewayHooks 完全接管，禁止回退到上游查询。
+		if c.GatewayHooks != nil && c.GatewayHooks.StrictMode() {
+			for _, q := range m.Question {
+				if c.ReceivedDNS != nil {
+					c.ReceivedDNS.Inc(1)
+				}
+				answers, rcode := c.GatewayHooks.HandleDNS(w.RemoteAddr(), q)
+				if rcode != dns.RcodeSuccess {
+					m.Answer = nil
+					m.SetRcode(r, rcode)
+					break
+				}
+				if len(answers) > 0 {
+					if c.ProxiedDNS != nil {
+						c.ProxiedDNS.Inc(1)
+					}
+					m.Answer = append(m.Answer, answers...)
+				}
+			}
 			if err := w.WriteMsg(m); err != nil {
 				l.Error().Err(err).Msg("failed to write DNS response")
 			}
