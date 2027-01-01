@@ -5,6 +5,7 @@ on:
     branches: [main]
     tags:
       - "v*"
+      - "gateway-v*"
   release:
     types: [published]
   workflow_dispatch:
@@ -28,12 +29,19 @@ jobs:
         run: |
           IMAGE_NAME="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-7)"
-          VERSION="${GITHUB_REF_NAME}"
+          RAW_VER="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
-            VERSION="${{ github.event.release.tag_name }}"
+            RAW_VER="${{ github.event.release.tag_name }}"
           fi
+          CLEAN_VER="${RAW_VER#gateway-}"
+          SEM_VER="${CLEAN_VER#v}"
+          IS_PRERELEASE="false"
+          case "${CLEAN_VER}" in *-*) IS_PRERELEASE="true" ;; esac
           echo "image=${REGISTRY}/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "semver=${SEM_VER}" >> "$GITHUB_OUTPUT"
+          echo "is_tag=$(echo "${GITHUB_REF}" | grep -q '^refs/tags/' && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
           echo "commit=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
@@ -56,10 +64,10 @@ jobs:
           images: ${{ steps.repo.outputs.image }}
           tags: |
             type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=${{ github.ref_name }},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-            type=raw,value=latest,enable=${{ !contains(github.ref, '-') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+            type=raw,value=${{ steps.repo.outputs.version }},enable=${{ steps.repo.outputs.is_tag == 'true' || github.event_name == 'release' }}
+            type=raw,value=${{ steps.repo.outputs.semver }},enable=${{ steps.repo.outputs.is_tag == 'true' || github.event_name == 'release' }}
+            type=raw,value=${{ github.ref_name }},enable=${{ startsWith(github.ref_name, 'gateway-v') }}
+            type=raw,value=latest,enable=${{ steps.repo.outputs.is_prerelease == 'false' && (github.ref == 'refs/heads/main' || steps.repo.outputs.is_tag == 'true' || github.event_name == 'release') }}
             type=raw,value=beta,enable=${{ contains(github.ref_name, 'beta') }}
 
       - name: Build and push multi-arch image (amd64 & arm64)
