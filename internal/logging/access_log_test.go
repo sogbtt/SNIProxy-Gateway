@@ -119,3 +119,36 @@ func TestStore_ConcurrentSafety(t *testing.T) {
 		t.Fatalf("expected bounded count 50, got %d", s.Count())
 	}
 }
+
+func TestStore_AggregatedDomainAndClientActivity(t *testing.T) {
+	s, err := NewStore(Options{MaxEntries: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Record(AccessEntry{Protocol: "dns", ClientIP: "192.168.1.99", Domain: "api.sony.com", Action: policy.ActionDeny, Reason: policy.ReasonDomainNotWhitelisted})
+	s.Record(AccessEntry{Protocol: "https", ClientIP: "192.168.1.99", Domain: "api.sony.com", Action: policy.ActionDeny, Reason: policy.ReasonDomainNotWhitelisted})
+	s.Record(AccessEntry{Protocol: "dns", ClientIP: "192.168.1.99", Domain: "github.com", Action: policy.ActionAllow, Reason: policy.ReasonAllowed})
+
+	agg := s.QueryAggregated(Filter{})
+	if len(agg) != 2 {
+		t.Fatalf("expected 2 aggregated domains, got %d", len(agg))
+	}
+	var sonyFound bool
+	for _, item := range agg {
+		if item.Domain == "api.sony.com" {
+			sonyFound = true
+			if item.TotalCount != 2 || item.DeniedCount != 2 || !item.CanQuickWhitelist {
+				t.Fatalf("unexpected sony aggregate: %+v", item)
+			}
+		}
+	}
+	if !sonyFound {
+		t.Fatal("expected api.sony.com in aggregated logs")
+	}
+
+	acts := s.ClientActivities()
+	ps5, ok := acts["192.168.1.99"]
+	if !ok || ps5.TotalRequests != 3 || ps5.AllowedRequests != 1 || ps5.DeniedRequests != 2 || ps5.LastSeen.IsZero() {
+		t.Fatalf("unexpected client activity: %+v", ps5)
+	}
+}

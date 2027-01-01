@@ -390,6 +390,11 @@ func (g *Gateway) Config() *Config {
 	return st.Config.Clone()
 }
 
+// ConfigPath 返回当前绑定的配置文件磁盘路径。
+func (g *Gateway) ConfigPath() string {
+	return g.configPath
+}
+
 // PolicyEngine 返回共享的严格白名单策略引擎。
 func (g *Gateway) PolicyEngine() *policy.Engine {
 	return g.policyEngine

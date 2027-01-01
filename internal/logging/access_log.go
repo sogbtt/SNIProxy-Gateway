@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,12 +44,41 @@ type Options struct {
 	Logger       *zerolog.Logger
 }
 
+// ClientActivity 记录单个客户端 IP 的最近活动时间与累计访问统计。
+type ClientActivity struct {
+	ClientIP        string    `json:"client_ip"`
+	LastSeen        time.Time `json:"last_seen"`
+	TotalRequests   int64     `json:"total_requests"`
+	AllowedRequests int64     `json:"allowed_requests"`
+	DeniedRequests  int64     `json:"denied_requests"`
+	DNSRequests     int64     `json:"dns_requests"`
+	HTTPRequests    int64     `json:"http_requests"`
+	HTTPSRequests   int64     `json:"https_requests"`
+}
+
+// AggregatedDomainEntry 表示按相同域名合并后的访问统计摘要。
+type AggregatedDomainEntry struct {
+	Domain            string        `json:"domain"`
+	TotalCount        int64         `json:"total_count"`
+	AllowedCount      int64         `json:"allowed_count"`
+	DeniedCount       int64         `json:"denied_count"`
+	LastSeen          time.Time     `json:"last_seen"`
+	LastClientIP      string        `json:"last_client_ip"`
+	LastProtocol      string        `json:"last_protocol"`
+	LastAction        policy.Action `json:"last_action"`
+	LastReason        policy.Reason `json:"last_reason"`
+	Protocols         []string      `json:"protocols"`
+	Clients           []string      `json:"clients"`
+	CanQuickWhitelist bool          `json:"can_quick_whitelist"`
+}
+
 // Filter 定义访问日志检索过滤条件。
 type Filter struct {
 	Protocol string
 	Action   policy.Action
 	Reason   policy.Reason
 	ClientIP string
+	Domain   string
 	Keyword  string // 匹配 domain / client_ip / detail / reason
 	Limit    int
 }
@@ -67,6 +97,7 @@ type Store struct {
 	fileSize     int64
 	logger       *zerolog.Logger
 	nextID       atomic.Uint64
+	clientStats  map[string]*ClientActivity
 }
 
 // NewStore 初始化有界访问日志存储器。
@@ -87,6 +118,7 @@ func NewStore(opts Options) (*Store, error) {
 		filePath:     strings.TrimSpace(opts.FilePath),
 		maxFileBytes: maxBytes,
 		logger:       opts.Logger,
+		clientStats:  make(map[string]*ClientActivity),
 	}
 
 	if s.filePath != "" {
@@ -133,6 +165,33 @@ func (s *Store) Record(entry AccessEntry) AccessEntry {
 	} else {
 		s.entries[s.head] = entry
 		s.head = (s.head + 1) % s.capacity
+	}
+	if entry.ClientIP != "" {
+		// 限制活跃客户端统计表容量上限（4096）防止异常扫段耗尽软路由内存
+		act, ok := s.clientStats[entry.ClientIP]
+		if !ok && len(s.clientStats) < 4096 {
+			act = &ClientActivity{ClientIP: entry.ClientIP}
+			s.clientStats[entry.ClientIP] = act
+		}
+		if act != nil {
+			if entry.Timestamp.After(act.LastSeen) {
+				act.LastSeen = entry.Timestamp
+			}
+			act.TotalRequests++
+			if entry.Action == policy.ActionAllow {
+				act.AllowedRequests++
+			} else {
+				act.DeniedRequests++
+			}
+			switch strings.ToLower(entry.Protocol) {
+			case "dns":
+				act.DNSRequests++
+			case "http":
+				act.HTTPRequests++
+			case "https":
+				act.HTTPSRequests++
+			}
+		}
 	}
 	s.appendFileLocked(entry)
 	s.mu.Unlock()
@@ -195,6 +254,7 @@ func (s *Store) Query(f Filter) []AccessEntry {
 	kw := strings.ToLower(strings.TrimSpace(f.Keyword))
 	proto := strings.ToLower(strings.TrimSpace(f.Protocol))
 	client := strings.TrimSpace(f.ClientIP)
+	domFilter := strings.ToLower(strings.TrimSpace(f.Domain))
 
 	limit := f.Limit
 	if limit <= 0 || limit > s.count {
@@ -216,7 +276,10 @@ func (s *Store) Query(f Filter) []AccessEntry {
 		if f.Reason != "" && e.Reason != f.Reason {
 			continue
 		}
-		if client != "" && e.ClientIP != client {
+		if client != "" && !strings.Contains(e.ClientIP, client) {
+			continue
+		}
+		if domFilter != "" && !strings.Contains(strings.ToLower(e.Domain), domFilter) {
 			continue
 		}
 		if kw != "" {
@@ -231,6 +294,96 @@ func (s *Store) Query(f Filter) []AccessEntry {
 		if len(out) >= limit {
 			break
 		}
+	}
+	return out
+}
+
+// QueryAggregated 按相同域名合并过滤后的日志记录并统计总次数、放行次数、拦截次数与一键加白资格。
+func (s *Store) QueryAggregated(f Filter) []AggregatedDomainEntry {
+	rawFilter := f
+	rawFilter.Limit = 0 // 聚合阶段先遍历保留周期内全部匹配日志
+	entries := s.Query(rawFilter)
+	if len(entries) == 0 {
+		return nil
+	}
+
+	type acc struct {
+		entry     AggregatedDomainEntry
+		protoSet  map[string]struct{}
+		clientSet map[string]struct{}
+	}
+	byDomain := make(map[string]*acc)
+	for _, e := range entries {
+		key := strings.ToLower(strings.TrimSpace(e.Domain))
+		if key == "" {
+			key = "(空域名)"
+		}
+		item, ok := byDomain[key]
+		if !ok {
+			item = &acc{
+				entry: AggregatedDomainEntry{
+					Domain:       key,
+					LastSeen:     e.Timestamp,
+					LastClientIP: e.ClientIP,
+					LastProtocol: e.Protocol,
+					LastAction:   e.Action,
+					LastReason:   e.Reason,
+				},
+				protoSet:  make(map[string]struct{}),
+				clientSet: make(map[string]struct{}),
+			}
+			byDomain[key] = item
+		}
+		item.entry.TotalCount++
+		if e.Action == policy.ActionAllow {
+			item.entry.AllowedCount++
+		} else {
+			item.entry.DeniedCount++
+		}
+		if e.Reason == policy.ReasonDomainNotWhitelisted || e.Reason == policy.ReasonEmptyWhitelist {
+			if _, err := policy.NormalizeDomain(e.Domain); err == nil {
+				item.entry.CanQuickWhitelist = true
+			}
+		}
+		if e.Protocol != "" {
+			item.protoSet[e.Protocol] = struct{}{}
+		}
+		if e.ClientIP != "" {
+			item.clientSet[e.ClientIP] = struct{}{}
+		}
+	}
+
+	out := make([]AggregatedDomainEntry, 0, len(byDomain))
+	for _, item := range byDomain {
+		for p := range item.protoSet {
+			item.entry.Protocols = append(item.entry.Protocols, p)
+		}
+		sort.Strings(item.entry.Protocols)
+		for c := range item.clientSet {
+			item.entry.Clients = append(item.entry.Clients, c)
+		}
+		sort.Strings(item.entry.Clients)
+		out = append(out, item.entry)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].LastSeen.Equal(out[j].LastSeen) {
+			return out[i].LastSeen.After(out[j].LastSeen)
+		}
+		return out[i].TotalCount > out[j].TotalCount
+	})
+	if f.Limit > 0 && len(out) > f.Limit {
+		out = out[:f.Limit]
+	}
+	return out
+}
+
+// ClientActivities 返回按客户端 IP 记录的最近活动与累计统计副本。
+func (s *Store) ClientActivities() map[string]ClientActivity {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]ClientActivity, len(s.clientStats))
+	for k, v := range s.clientStats {
+		out[k] = *v
 	}
 	return out
 }
