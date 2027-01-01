@@ -1,6 +1,5 @@
 #!/bin/sh
 # SNIProxy-Gateway OpenWrt 真机部署内核路由与隔离验证脚本
-# 当前状态：待在真实 OpenWrt + Docker + MOMO 宿主机上执行验证。
 # 特性：兼容 scratch 精简镜像（不依赖容器内 sh/ip），直接从 Linux 内核网络命名空间
 #       （nsenter 或 /proc/<PID>/net/route）读取并严格校验真实默认路由。
 #       绝不将 docker inspect 网络元数据当作默认路由验证成功！

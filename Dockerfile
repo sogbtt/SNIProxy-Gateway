@@ -3,7 +3,7 @@ LABEL maintainer="SNIProxy-Gateway"
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=v0.1.0-test
+ARG VERSION=v0.1.0-beta.1
 ARG COMMIT=unknown
 # Go 1.27+ 已默认内置 goroutineleakprofile 与 jsonv2，勿设置 GOEXPERIMENT=goroutineleakprofile；
 # 如需回退到 golang:1.26-alpine，可通过 --build-arg GOEXPERIMENT=goroutineleakprofile,jsonv2 开启。

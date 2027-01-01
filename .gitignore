@@ -13,7 +13,7 @@ _test
 
 *.cgo1.go
 *.cgo2.c
-_cgo_defun.c
+_cgo_defun.go
 _cgo_gotypes.go
 _cgo_export.*
 
@@ -22,8 +22,19 @@ _testmain.go
 *.exe
 *.test
 *.prof
-config.yaml
 
+# Local runtime configs, credentials, and logs
+config.yaml
+gateway.yaml
+auth.json
+access.jsonl
+access.jsonl.*
+.env
+.env.local
+
+# Build artifacts & offline Docker images
 .TODO.md
 /sniproxy
 dist/
+*.tar
+*.tar.gz

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 上游项目（mosajjal/sniproxy）
+    url: https://github.com/mosajjal/sniproxy
+    about: 关于原版 sniproxy 通用代理核心本身的问题，可参考上游仓库。

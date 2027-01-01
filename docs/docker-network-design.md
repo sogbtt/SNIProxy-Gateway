@@ -1,6 +1,6 @@
 # OpenWrt + MOMO 环境 Docker 双网卡部署与网络设计方案
 
-> **当前验证状态**：本方案已完成完整拓扑设计、路由推演、Compose 模板与内核路由验证脚本编写；因当前开发机（Windows）无 Docker 及真实 OpenWrt 宿主机，**所有真机网络、路由实测与 MOMO 共存项均标记为「待真机验证」**，且脚本均为只读检查，绝不擅自修改真实 OpenWrt、MOMO、Docker 或防火墙配置。
+> **当前验证状态**：已在 OpenWrt 24.10.0（Docker Engine 28.0.1 / Docker Compose 2.30.1 / Linux AMD64）实机验证 Macvlan + Bridge 双网卡容器启动、独立局域网 IP、Web 管理后台访问、Windows 客户端 GitHub HTTPS 代理访问及 PS5 真实接入 DNS 拦截。ARM64 架构与 `gw_priority`（Docker Compose >= v2.33.1）覆盖方案尚待真机验证。所有参考脚本均为只读检查，绝不擅自修改路由器、MOMO、Docker 或防火墙配置。
 
 ---
 
@@ -57,12 +57,12 @@ flowchart LR
 ### 3.1 新旧版本 Docker 默认路由控制策略
 
 1. **Docker Engine >= 28.0.0（API >= 1.48）且 Docker Compose >= v2.33.1（显式 `gw_priority`，推荐）**：
-   - 使用 [docker-compose.yml](file:///f:/Codex/Gemini/SNIProxy-Gateway/deployments/docker/docker-compose.yml) 叠加 [docker-compose.gw-priority.yml](file:///f:/Codex/Gemini/SNIProxy-Gateway/deployments/docker/docker-compose.gw-priority.yml)：
+   - 使用 [docker-compose.yml](../deployments/docker/docker-compose.yml) 叠加 [docker-compose.gw-priority.yml](../deployments/docker/docker-compose.gw-priority.yml)：
      - `00_gw_egress_bridge`：`gw_priority: 100`（明确设为默认出口）
      - `99_gw_lan_macvlan`：`gw_priority: 0`（明确不承担默认出口）
-2. **旧版 Docker（OpenWrt 常见版本，不支持 `gw_priority` 字段）**：
-   - 仅使用基础 [docker-compose.yml](file:///f:/Codex/Gemini/SNIProxy-Gateway/deployments/docker/docker-compose.yml)，利用网络名字典序（`00_gw_egress_bridge` < `99_gw_lan_macvlan`）优先挂载 Bridge 为默认网关；
-   - **不可盲信字典序假设**：启动后必须运行 [verify-network.sh](file:///f:/Codex/Gemini/SNIProxy-Gateway/deployments/openwrt/verify-network.sh) 从内核路由表验证真实 `default via 172.28.0.1`！
+2. **旧版 Docker Compose（< v2.33.1，不支持 `gw_priority` 字段）**：
+   - 仅使用基础 [docker-compose.yml](../deployments/docker/docker-compose.yml)，利用网络名字典序（`00_gw_egress_bridge` < `99_gw_lan_macvlan`）优先挂载 Bridge 为默认网关；
+   - **不可盲信字典序假设**：启动后必须运行 [verify-network.sh](../deployments/openwrt/verify-network.sh) 从内核路由表验证真实 `default via 172.28.0.1`！
 
 ### 3.2 `scratch` 精简镜像内核级路由验证方案
 
@@ -109,10 +109,11 @@ flowchart LR
 
 ---
 
-## 6. 真机验证清单（当前状态：待真机验证）
+## 6. 真机验证状态清单
 
-- [ ] **待真机验证**：OpenWrt 宿主机 Docker 拉起 `00_gw_egress_bridge` + `99_gw_lan_macvlan`（无 IPAM 重复预留报错），验证 `gw_priority` 或旧版 Docker 兼容行为
-- [ ] **待真机验证**：通过 `verify-network.sh`（`nsenter` 或 `/proc/$PID/net/route`）实测确认内核默认路由 `default via 172.28.0.1` 且 `192.168.1.99` 回包走 Macvlan
-- [ ] **待真机验证**：宿主机 `dnsmasq (53)`、`LuCI (80/443)` 零冲突，局域网其他设备与 MOMO 正常分流不受影响
-- [ ] **待真机验证**：网关审计日志记录的 PS5 来源 IP 为真实 `192.168.1.99`
-- [ ] **待真机验证**：PS5 白名单访问、非白名单阻断、DNS 抓包零外泄、GitHub 下载重定向及停容器断网回归
+- [x] **已验证（AMD64）**：OpenWrt 24.10.0（Docker Engine 28.0.1 / Docker Compose 2.30.1）拉起 `00_gw_egress_bridge` + `99_gw_lan_macvlan` 并分配独立局域网 IP
+- [x] **已验证（AMD64）**：Web 管理后台访问、Windows 客户端 GitHub HTTPS 代理访问成功
+- [x] **已验证（AMD64）**：PS5 真实接入及未授权域名 DNS 拦截、访问日志记录及真实来源 IP 识别
+- [ ] **待验证**：ARM64 真机部署与长期稳定性测试
+- [ ] **待验证**：Docker Compose >= v2.33.1 环境下 `docker-compose.gw-priority.yml` 实测
+- [ ] **待验证**：全场景 DNS 抓包零外泄、IPv6 旁路压力测试及各类 MOMO/sing-box 混合规则长期共存回归

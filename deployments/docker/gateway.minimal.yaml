@@ -44,9 +44,9 @@ management:
   enabled: true
   bind: "192.168.1.53:8088"
   auth_file: "/etc/sniproxy-gateway/auth.json"
-  # 建议仅填写管理员电脑/手机固定 IP，避免将受限设备（如 PS5 192.168.1.99）纳入管理访问范围
+  # 仅填写管理电脑/手机的固定 IP（请勿将受控设备如 192.168.1.99 加入此处）
   allowed_cidrs:
-    - "192.168.1.10/32"
+    - "192.168.1.100/32"
     - "127.0.0.1/32"
   session_ttl_hours: 12
 

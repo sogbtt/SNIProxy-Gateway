@@ -1,44 +1,88 @@
-name: Publish binaries on Release
+name: Build Offline Docker Release Assets
+
 on:
   release:
-    types: [created]
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0-beta.1)"
+        required: true
+        type: string
 
 jobs:
-  releases-matrix:
-    name: Release Go Binary
+  package-release:
     runs-on: ubuntu-latest
-    strategy:
-      # one unsupported target must not cancel the rest of the release
-      fail-fast: false
-      matrix:
-        # build and publish in parallel: linux/386, linux/amd64, windows/386, windows/amd64, darwin/386, darwin/amd64
-        goos: [linux, windows, darwin, freebsd, openbsd]
-        goarch: ["386", amd64, arm64, arm]
-        exclude:
-          - goarch: "386"
-            goos: darwin
-          - goarch: "arm"
-            goos: darwin
-          # windows/arm port was removed in Go 1.26
-          - goarch: "arm"
-            goos: windows
+    permissions:
+      contents: write
+
     steps:
-      - uses: actions/checkout@v7
-      - uses: wangyoucao577/go-release-action@master
-        env:
-          CGO_ENABLED: 0 # support alpine
-          # opt-in Go 1.26 experiments: runtime goroutine leak profile, and the
-          # v2 encoding/json implementation. Both are default-on in Go 1.27.
-          GOEXPERIMENT: goroutineleakprofile,jsonv2
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag & image metadata
+        id: info
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            TAG="${{ github.event.release.tag_name }}"
+          else
+            TAG="${{ inputs.tag }}"
+          fi
+          SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-7)"
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "commit=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${REPO_LOWER}:${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build offline linux/amd64 Docker image tar
+        uses: docker/build-push-action@v6
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          # must stay on the Go version whose experiments are named in the env
-          # above. This action installs the latest Go by default, and 1.27
-          # deleted the goroutineleakprofile experiment, so an unpinned build
-          # dies with "unknown GOEXPERIMENT goroutineleakprofile".
-          goversion: "1.26"
-          goos: ${{ matrix.goos }}
-          goarch: ${{ matrix.goarch }}
-          project_path: "./cmd/sniproxy"
-          ldflags: "-s -w -X main.version=${{ github.event.release.tag_name }} -X main.commit=${{ github.sha }}"
-          build_flags: -v
+          context: .
+          platforms: linux/amd64
+          outputs: type=docker,dest=release-assets/sniproxy-gateway-${{ steps.info.outputs.tag }}-linux-amd64.tar
+          tags: |
+            ${{ steps.info.outputs.image }}
+            sniproxy-gateway:${{ steps.info.outputs.tag }}
+          build-args: |
+            VERSION=${{ steps.info.outputs.tag }}
+            COMMIT=${{ steps.info.outputs.commit }}
+
+      - name: Build offline linux/arm64 Docker image tar
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          outputs: type=docker,dest=release-assets/sniproxy-gateway-${{ steps.info.outputs.tag }}-linux-arm64.tar
+          tags: |
+            ${{ steps.info.outputs.image }}
+            sniproxy-gateway:${{ steps.info.outputs.tag }}
+          build-args: |
+            VERSION=${{ steps.info.outputs.tag }}
+            COMMIT=${{ steps.info.outputs.commit }}
+
+      - name: Copy deployment configs and generate SHA256SUMS.txt
+        run: |
+          mkdir -p release-assets
+          cp deployments/docker/docker-compose.yml release-assets/
+          cp deployments/docker/docker-compose.gw-priority.yml release-assets/
+          cp deployments/docker/gateway.minimal.yaml release-assets/
+          cp deployments/docker/.env.example release-assets/
+          cp configs/gateway.example.yaml release-assets/
+          cp docs/deployment-zh.md release-assets/
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ steps.info.outputs.tag }}" release-assets/* --clobber
