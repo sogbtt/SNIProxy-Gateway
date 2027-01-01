@@ -129,17 +129,18 @@ func WithConfigPath(path string) Option {
 // Gateway 是严格白名单隔离网关的核心协调器，实现 sniproxy.GatewayHooks。
 // 所有安全策略、客户端白名单、目标 IP 拦截与上游 DNS 均在服务对外监听前同步完成初始化。
 type Gateway struct {
-	configPath       string
-	logger           zerolog.Logger
-	policyEngine     *policy.Engine
-	logStore         *logging.Store
-	stats            *Stats
-	state            atomic.Pointer[RuntimeState]
-	proxyCfg         *sniproxy.Config
-	selfIPs          []netip.Addr
-	overrideResolver rdns.Resolver
-	overrideDialer   proxy.Dialer
-	reloadMu         sync.Mutex
+	configPath        string
+	logger            zerolog.Logger
+	policyEngine      *policy.Engine
+	logStore          *logging.Store
+	stats             *Stats
+	state             atomic.Pointer[RuntimeState]
+	proxyCfg          *sniproxy.Config
+	selfIPs           []netip.Addr
+	overrideResolver  rdns.Resolver
+	overrideDialer    proxy.Dialer
+	reloadMu          sync.Mutex
+	pendingRestartCfg *Config // 受 reloadMu 保护：记录已落盘但需重启才生效的磁盘配置，防止被后续热更新覆盖
 }
 
 // NewFromFile 从 YAML 配置文件同步初始化严格模式网关。
@@ -285,7 +286,7 @@ func (g *Gateway) buildStrictDialer(cfg *Config) (proxy.Dialer, bool, error) {
 	}
 	uri, err := url.Parse(raw)
 	if err != nil || uri.Scheme != "socks5" || uri.Host == "" {
-		return nil, true, fmt.Errorf("invalid strict upstream_socks5 %q", raw)
+		return nil, true, fmt.Errorf("invalid strict upstream_socks5 %q", RedactURL(raw))
 	}
 	var user, pass string
 	if uri.User != nil {
@@ -294,7 +295,7 @@ func (g *Gateway) buildStrictDialer(cfg *Config) (proxy.Dialer, bool, error) {
 	}
 	client, err := socks5.NewClient(uri.Host, user, pass, sniproxy.SOCKS5TCPTimeout, sniproxy.SOCKS5UDPTimeout)
 	if err != nil {
-		return nil, true, fmt.Errorf("failed to initialize SOCKS5 dialer %q (direct fallback is forbidden): %w", raw, err)
+		return nil, true, fmt.Errorf("failed to initialize SOCKS5 dialer %q (direct fallback is forbidden): %s", RedactURL(raw), RedactString(err.Error()))
 	}
 	return client, true, nil
 }
@@ -314,8 +315,8 @@ func (g *Gateway) buildStrictUpstreamDNS(cfg *Config, baseCfg *sniproxy.Config) 
 	}
 	client, err := sniproxy.NewDNSClient(baseCfg, cfg.Network.UpstreamDNS, false, dnsProxy)
 	if err != nil {
-		return sniproxy.DNSClient{}, fmt.Errorf("failed to initialize independent upstream DNS client %q (proxy=%t, direct fallback forbidden): %w",
-			cfg.Network.UpstreamDNS, cfg.Network.UpstreamDNSOverSOCKS5, err)
+		return sniproxy.DNSClient{}, fmt.Errorf("failed to initialize independent upstream DNS client %q (proxy=%t, direct fallback forbidden): %s",
+			RedactURL(cfg.Network.UpstreamDNS), cfg.Network.UpstreamDNSOverSOCKS5, RedactString(err.Error()))
 	}
 	return *client, nil
 }
@@ -489,9 +490,20 @@ func (g *Gateway) applyConfigLocked(newCfg *Config, persist bool) error {
 	}
 
 	if persist && g.configPath != "" {
-		if err := SaveConfigFile(g.configPath, cp); err != nil {
+		// 若此前已通过 SaveForRestart 保存过待重启配置，仅将本次热更新字段合并进磁盘配置，
+		// 严格保留已保存的必须重启字段，防止后续热操作覆盖待重启配置。
+		diskCfg := cp
+		if g.pendingRestartCfg != nil {
+			merged := g.pendingRestartCfg.Clone()
+			CopyHotReloadableFields(merged, cp)
+			diskCfg = merged
+		}
+		if err := SaveConfigFile(g.configPath, diskCfg); err != nil {
 			g.stats.RecordReload(err)
 			return err
+		}
+		if g.pendingRestartCfg != nil {
+			g.pendingRestartCfg = diskCfg.Clone()
 		}
 	}
 
@@ -505,6 +517,9 @@ func (g *Gateway) applyConfigLocked(newCfg *Config, persist bool) error {
 	}
 	if g.logStore != nil {
 		g.logStore.SetRetention(cp.Logging.RetentionDuration())
+	}
+	if g.pendingRestartCfg == nil {
+		g.stats.SetPendingRestart(nil)
 	}
 	g.stats.RecordReload(nil)
 	return nil
@@ -788,10 +803,11 @@ func (g *Gateway) dialHTTPWithRuntime(ctx context.Context, st *RuntimeState, _ s
 
 	dstIP, err := st.UpstreamClient.LookupDomain(normDomain, st.PreferredVersion)
 	if err != nil {
+		redactedErr := RedactString(err.Error())
 		if reqState != nil {
-			reqState.setDialResult("", false, policy.ReasonUpstreamDNSFailed, err.Error())
+			reqState.setDialResult("", false, policy.ReasonUpstreamDNSFailed, redactedErr)
 		}
-		return nil, fmt.Errorf("strict gateway upstream DNS resolution failed for %q: %w", normDomain, err)
+		return nil, fmt.Errorf("strict gateway upstream DNS resolution failed for %q: %s", normDomain, redactedErr)
 	}
 
 	if allowed, reason := st.Policy.CheckDestinationIP(dstIP); !allowed {
@@ -804,10 +820,11 @@ func (g *Gateway) dialHTTPWithRuntime(ctx context.Context, st *RuntimeState, _ s
 	targetAddr := net.JoinHostPort(dstIP.String(), port)
 	conn, err := g.dialWithState(ctx, st, targetAddr)
 	if err != nil {
+		redactedErr := RedactString(err.Error())
 		if reqState != nil {
-			reqState.setDialResult(dstIP.String(), false, policy.ReasonUpstreamConnectFailed, err.Error())
+			reqState.setDialResult(dstIP.String(), false, policy.ReasonUpstreamConnectFailed, redactedErr)
 		}
-		return nil, err
+		return nil, errors.New(redactedErr)
 	}
 
 	if reqState != nil {
@@ -845,7 +862,9 @@ func (g *Gateway) CompleteHTTPRequest(ctx context.Context, err error) {
 		reason = policy.ReasonUpstreamConnectFailed
 	}
 	if detail == "" {
-		detail = err.Error()
+		detail = RedactString(err.Error())
+	} else {
+		detail = RedactString(detail)
 	}
 	if policyBlocked {
 		g.stats.RecordHTTP(OutcomePolicyDenied)
@@ -874,7 +893,7 @@ func (g *Gateway) RecordHTTPSPreAuthDeny(srcAddr net.Addr, reason string, detail
 		Domain:   "",
 		Action:   policy.ActionDeny,
 		Reason:   policy.Reason(reason),
-		Detail:   detail,
+		Detail:   RedactString(detail),
 	})
 }
 
@@ -929,6 +948,7 @@ func (g *Gateway) ResolveAndDialHTTPS(connCtx context.Context, lookupDomain stri
 
 	dstIP, err := st.UpstreamClient.LookupDomain(lookupDomain, st.PreferredVersion)
 	if err != nil {
+		redactedErr := RedactString(err.Error())
 		g.stats.RecordHTTPS(OutcomeUpstreamFailed)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol: "https",
@@ -936,9 +956,9 @@ func (g *Gateway) ResolveAndDialHTTPS(connCtx context.Context, lookupDomain stri
 			Domain:   connState.normalizedSNI,
 			Action:   policy.ActionDeny,
 			Reason:   policy.ReasonUpstreamDNSFailed,
-			Detail:   err.Error(),
+			Detail:   redactedErr,
 		})
-		return nil, "", err
+		return nil, "", errors.New(redactedErr)
 	}
 
 	if allowed, reason := st.Policy.CheckDestinationIP(dstIP); !allowed {
@@ -957,6 +977,7 @@ func (g *Gateway) ResolveAndDialHTTPS(connCtx context.Context, lookupDomain stri
 	targetAddr := net.JoinHostPort(dstIP.String(), strconv.Itoa(port))
 	target, err := g.dialWithState(connCtx, st, targetAddr)
 	if err != nil {
+		redactedErr := RedactString(err.Error())
 		g.stats.RecordHTTPS(OutcomeUpstreamFailed)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol: "https",
@@ -965,9 +986,9 @@ func (g *Gateway) ResolveAndDialHTTPS(connCtx context.Context, lookupDomain stri
 			Action:   policy.ActionDeny,
 			Reason:   policy.ReasonUpstreamConnectFailed,
 			TargetIP: dstIP.String(),
-			Detail:   err.Error(),
+			Detail:   redactedErr,
 		})
-		return nil, dstIP.String(), err
+		return nil, dstIP.String(), errors.New(redactedErr)
 	}
 
 	g.stats.RecordHTTPS(OutcomeAllowed)

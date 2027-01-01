@@ -474,7 +474,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"gateway_ipv4":    cfg.Network.GatewayIPv4,
 		"gateway_ipv6":    cfg.Network.GatewayIPv6,
 		"ip_mode":         cfg.Network.IPMode,
-		"upstream_dns":    cfg.Network.UpstreamDNS,
+		"upstream_dns":    gateway.RedactURL(cfg.Network.UpstreamDNS),
 		"stats":           st,
 		"summary": map[string]any{
 			"dns_requests":    st.DNSRequests,
@@ -1178,7 +1178,7 @@ type settingsUpdatePayload struct {
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		cfg := s.gw.Config()
+		cfg := gateway.RedactConfig(s.gw.Config())
 		st := s.gw.StatsSnapshot()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"network":                cfg.Network,
@@ -1198,6 +1198,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 
 		applyFields := func(cur *gateway.Config) (*gateway.Config, error) {
+			orig := cur.Clone()
 			cur.Network.UpstreamDNS = strings.TrimSpace(req.UpstreamDNS)
 			cur.Network.UpstreamSOCKS5 = strings.TrimSpace(req.UpstreamSOCKS5)
 			cur.Network.UpstreamDNSOverSOCKS5 = req.UpstreamDNSOverSOCKS5
@@ -1225,6 +1226,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			if req.SessionTTLHours > 0 {
 				cur.Management.SessionTTLHours = req.SessionTTLHours
+			}
+			if err := gateway.RestoreRedactedSecrets(cur, orig); err != nil {
+				return nil, err
 			}
 			return cur, nil
 		}
@@ -1301,6 +1305,16 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 	parsed, err := gateway.ParseConfigBytes([]byte(req.YAML))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "备份配置校验失败："+err.Error())
+		return
+	}
+	// 恢复脱敏备份时自动保留当前已配置的 SOCKS5 密码与上游 DNS 凭据，防止意外清空
+	existingCfg := s.gw.Config()
+	if pending := s.gw.PendingRestartConfig(); pending != nil {
+		gateway.CopyHotReloadableFields(pending, existingCfg)
+		existingCfg = pending
+	}
+	if err := gateway.RestoreRedactedSecrets(parsed, existingCfg); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "备份凭据还原失败："+err.Error())
 		return
 	}
 	if err := s.gw.ApplyAndPersist(parsed); err != nil {
@@ -1400,7 +1414,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func writeJSONError(w http.ResponseWriter, status int, message string) {
-	writeJSON(w, status, map[string]any{"error": message})
+	writeJSON(w, status, map[string]any{"error": gateway.RedactString(message)})
 }
 
 func newRuleID(prefix string) string {

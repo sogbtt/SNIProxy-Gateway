@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -158,22 +157,30 @@ func (s *Stats) TrackConn(proto string) func() {
 	}
 }
 
-// RecordReload 记录最近一次配置热重载的结果与待重启字段状态。
+// RecordReload 记录最近一次配置热重载的成功或失败状态。
+// 注意：仅尝试修改需重启字段但未实际写盘（被拒绝或用户取消）绝不误标 RestartRequired=true，
+// 只有调用 SetPendingRestart（真实写入待重启配置后）才会置为待重启状态。
 func (s *Stats) RecordReload(err error) {
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
 	if err != nil {
-		s.lastReloadError = err.Error()
-		var restartErr *RestartRequiredError
-		if errors.As(err, &restartErr) {
-			s.pendingRestartFields = append([]string(nil), restartErr.Fields...)
-		}
+		s.lastReloadError = RedactString(err.Error())
 		return
 	}
 	s.reloadCount.Add(1)
 	s.lastReloadAt = time.Now().UTC()
 	s.lastReloadError = ""
-	s.pendingRestartFields = nil
+}
+
+// SetPendingRestart 记录已经真实落盘、等待重启容器生效的字段列表；传空切片表示清除待重启状态。
+func (s *Stats) SetPendingRestart(fields []string) {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+	if len(fields) == 0 {
+		s.pendingRestartFields = nil
+		return
+	}
+	s.pendingRestartFields = append([]string(nil), fields...)
 }
 
 // Snapshot 采集当前只读统计快照。

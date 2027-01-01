@@ -276,7 +276,7 @@ func (c *Config) Validate() error {
 	}
 	parsedDNS, err := url.Parse(c.Network.UpstreamDNS)
 	if err != nil || parsedDNS.Host == "" {
-		return fmt.Errorf("invalid network.upstream_dns %q", c.Network.UpstreamDNS)
+		return fmt.Errorf("invalid network.upstream_dns %q", RedactURL(c.Network.UpstreamDNS))
 	}
 	switch parsedDNS.Scheme {
 	case "udp", "udp6", "tcp", "tcp6", "tls", "tls6", "tcp-tls", "tcp-tls6", "https", "quic":
@@ -287,11 +287,11 @@ func (c *Config) Validate() error {
 	if c.Network.UpstreamSOCKS5 != "" {
 		u, err := url.Parse(c.Network.UpstreamSOCKS5)
 		if err != nil || u.Scheme != "socks5" || u.Host == "" {
-			return fmt.Errorf("invalid network.upstream_socks5 %q (expected socks5://host:port)", c.Network.UpstreamSOCKS5)
+			return fmt.Errorf("invalid network.upstream_socks5 %q (expected socks5://host:port)", RedactURL(c.Network.UpstreamSOCKS5))
 		}
 		host, portStr, err := net.SplitHostPort(u.Host)
 		if err != nil || strings.TrimSpace(host) == "" {
-			return fmt.Errorf("invalid network.upstream_socks5 %q: explicit host:port is required", c.Network.UpstreamSOCKS5)
+			return fmt.Errorf("invalid network.upstream_socks5 %q: explicit host:port is required", RedactURL(c.Network.UpstreamSOCKS5))
 		}
 		port, err := strconv.Atoi(portStr)
 		if err != nil || port < 1 || port > 65535 {
@@ -454,6 +454,32 @@ func ParseManagementCIDR(raw string) (netip.Prefix, error) {
 	}
 	addr = addr.Unmap()
 	return netip.PrefixFrom(addr, addr.BitLen()), nil
+}
+
+// CopyHotReloadableFields 将 src 中所有支持热更新的字段同步复制到 dst，
+// 保持 dst 中必须重启才能生效的字段（监听地址、网卡、日志路径/上限、管理监听/认证路径）原样不变。
+// 用于在存在已保存待重启配置时，确保后续白名单/客户端/热设置持久化不会覆盖待重启修改。
+func CopyHotReloadableFields(dst, src *Config) {
+	if dst == nil || src == nil {
+		return
+	}
+	dst.Domains = append([]policy.DomainRule(nil), src.Domains...)
+	dst.Clients = append([]policy.ClientRule(nil), src.Clients...)
+	dst.Network.GatewayIPv4 = src.Network.GatewayIPv4
+	dst.Network.GatewayIPv6 = src.Network.GatewayIPv6
+	dst.Network.IPMode = src.Network.IPMode
+	dst.Network.UpstreamDNS = src.Network.UpstreamDNS
+	dst.Network.UpstreamSOCKS5 = src.Network.UpstreamSOCKS5
+	dst.Network.UpstreamDNSOverSOCKS5 = src.Network.UpstreamDNSOverSOCKS5
+	dst.DNS = src.DNS
+	if src.DNS.SuppressQUICDNS != nil {
+		v := *src.DNS.SuppressQUICDNS
+		dst.DNS.SuppressQUICDNS = &v
+	}
+	dst.Logging.Level = src.Logging.Level
+	dst.Logging.RetentionDays = src.Logging.RetentionDays
+	dst.Management.AllowedCIDRs = append([]string(nil), src.Management.AllowedCIDRs...)
+	dst.Management.SessionTTLHours = src.Management.SessionTTLHours
 }
 
 // Clone 深拷贝配置对象，避免外部切片修改影响运行态。

@@ -65,7 +65,7 @@ func runStrictGateway(cfgPath string, prof string) error {
 		Str("gateway_ipv4", gwCfg.Network.GatewayIPv4).
 		Str("gateway_ipv6", gwCfg.Network.GatewayIPv6).
 		Str("ip_mode", gwCfg.Network.IPMode).
-		Str("upstream_dns", gwCfg.Network.UpstreamDNS).
+		Str("upstream_dns", gateway.RedactURL(gwCfg.Network.UpstreamDNS)).
 		Int("enabled_domains", pStats.EnabledExactCount+pStats.EnabledWildcardCount).
 		Int("enabled_clients", pStats.EnabledClientCount).
 		Msg("starting SNIProxy-Gateway in STRICT whitelist mode (fail-closed)")
