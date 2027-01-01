@@ -1,0 +1,5 @@
+# 保证 Linux / OpenWrt 脚本始终以 LF 换行符签出，避免 ash/sh 报 \r 错误
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
