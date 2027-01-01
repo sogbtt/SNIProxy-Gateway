@@ -426,8 +426,12 @@ func (g *Gateway) Close() error {
 }
 
 // ReloadFromFile 从绑定的配置文件原子热重载策略与上游 DNS。
-// 若文件缺失、解析失败、校验失败或包含必须重启的字段，严格保留原有快照不变。
+// 与管理后台配置持久化共用同一把 reloadMu 串行锁：读盘、校验、编译与快照切换均在临界区内完成，
+// 杜绝 SIGHUP 热加载与后台保存并发时发生旧配置覆盖新配置的竞态。
 func (g *Gateway) ReloadFromFile() error {
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+
 	if g.configPath == "" {
 		return fmt.Errorf("gateway has no config file path bound")
 	}
@@ -436,22 +440,27 @@ func (g *Gateway) ReloadFromFile() error {
 		g.stats.RecordReload(err)
 		return err
 	}
-	return g.ApplyConfig(newCfg)
+	return g.applyConfigLocked(newCfg, false)
 }
 
 // ApplyConfig 原子热更新运行配置（使用单一 RuntimeState 指针完成一次性提交）。
-// 1. 若变更了必须重启才能生效的字段（如监听地址、网卡、日志文件路径/上限），直接拒绝热更新并返回 *RestartRequiredError；
-// 2. 若任何校验、SOCKS5 或上游 DNS 初始化失败，返回错误并保持原有完整快照不变；
-// 3. 全部编译成功后，单次原子切换 g.state，确保并发请求绝不混用新旧配置。
 func (g *Gateway) ApplyConfig(newCfg *Config) error {
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+	return g.applyConfigLocked(newCfg, false)
+}
+
+// applyConfigLocked 必须在持有 g.reloadMu 时调用。
+// 1. 若变更了必须重启才能生效的字段，直接拒绝热更新并返回 *RestartRequiredError；
+// 2. 若任何校验、SOCKS5 或上游 DNS 初始化失败，返回错误并保持原有完整快照不变；
+// 3. 若 persist=true 且绑定了 configPath，先原子写盘成功后再切换内存态；
+// 4. 单次原子切换 g.state，并回收上一版本 HTTP Transport 空闲连接。
+func (g *Gateway) applyConfigLocked(newCfg *Config, persist bool) error {
 	if newCfg == nil {
 		err := fmt.Errorf("cannot apply nil gateway config")
 		g.stats.RecordReload(err)
 		return err
 	}
-
-	g.reloadMu.Lock()
-	defer g.reloadMu.Unlock()
 
 	cp := newCfg.Clone()
 	cp.normalizeDefaults()
@@ -472,6 +481,13 @@ func (g *Gateway) ApplyConfig(newCfg *Config) error {
 	if err != nil {
 		g.stats.RecordReload(err)
 		return err
+	}
+
+	if persist && g.configPath != "" {
+		if err := SaveConfigFile(g.configPath, cp); err != nil {
+			g.stats.RecordReload(err)
+			return err
+		}
 	}
 
 	// 单一原子切换 RuntimeState（并同步更新 policyEngine、全局日志等级与保留周期），
