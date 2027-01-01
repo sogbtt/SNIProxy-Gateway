@@ -469,7 +469,7 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 	clientIPStr := formatAddr(srcAddr, clientIP, err)
 
 	if st == nil || st.Config == nil || st.Policy == nil {
-		g.stats.IncDNS(false)
+		g.stats.RecordDNS(false)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol:  "dns",
 			ClientIP:  clientIPStr,
@@ -489,7 +489,7 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 	}
 
 	if !dec.Allowed {
-		g.stats.IncDNS(false)
+		g.stats.RecordDNS(false)
 		rcode := rejectRcodeFromConfig(cfg.DNS.RejectRcode)
 		if dec.Reason == policy.ReasonClientNotAllowed ||
 			dec.Reason == policy.ReasonClientEmptyWhitelist ||
@@ -512,7 +512,7 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 	switch q.Qtype {
 	case dns.TypeA:
 		if cfg.Network.IPMode == IPModeIPv6Only || cfg.Network.GatewayIPv4 == "" {
-			g.stats.IncDNS(false)
+			g.stats.RecordDNS(false)
 			g.logStore.Record(logging.AccessEntry{
 				Protocol:  "dns",
 				ClientIP:  clientIPStr,
@@ -533,7 +533,7 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 			},
 			A: net.ParseIP(cfg.Network.GatewayIPv4).To4(),
 		}
-		g.stats.IncDNS(true)
+		g.stats.RecordDNS(true)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol:  "dns",
 			ClientIP:  clientIPStr,
@@ -547,7 +547,7 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 
 	case dns.TypeAAAA:
 		if cfg.Network.IPMode == IPModeIPv4Only || cfg.Network.GatewayIPv6 == "" {
-			g.stats.IncDNS(false)
+			g.stats.RecordDNS(false)
 			g.logStore.Record(logging.AccessEntry{
 				Protocol:  "dns",
 				ClientIP:  clientIPStr,
@@ -568,7 +568,7 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 			},
 			AAAA: net.ParseIP(cfg.Network.GatewayIPv6).To16(),
 		}
-		g.stats.IncDNS(true)
+		g.stats.RecordDNS(true)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol:  "dns",
 			ClientIP:  clientIPStr,
@@ -582,7 +582,7 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 
 	case dns.TypeHTTPS, dns.TypeSVCB:
 		if cfg.DNS.ShouldSuppressQUICDNS() {
-			g.stats.IncDNS(false)
+			g.stats.RecordDNS(false)
 			g.logStore.Record(logging.AccessEntry{
 				Protocol:  "dns",
 				ClientIP:  clientIPStr,
@@ -597,7 +597,7 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 		fallthrough
 
 	default:
-		g.stats.IncDNS(false)
+		g.stats.RecordDNS(false)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol:  "dns",
 			ClientIP:  clientIPStr,
@@ -618,7 +618,7 @@ func (g *Gateway) BeginHTTPRequest(ctx context.Context, srcAddr net.Addr, hostHe
 	clientIPStr := formatAddr(srcAddr, clientIP, ipErr)
 
 	if st == nil || st.Policy == nil {
-		g.stats.IncHTTP(false)
+		g.stats.RecordHTTP(OutcomePolicyDenied)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol: "http",
 			ClientIP: clientIPStr,
@@ -631,7 +631,7 @@ func (g *Gateway) BeginHTTPRequest(ctx context.Context, srcAddr net.Addr, hostHe
 
 	hostOnly, err := policy.ExtractHostWithoutPort(hostHeader)
 	if err != nil {
-		g.stats.IncHTTP(false)
+		g.stats.RecordHTTP(OutcomePolicyDenied)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol: "http",
 			ClientIP: clientIPStr,
@@ -645,7 +645,7 @@ func (g *Gateway) BeginHTTPRequest(ctx context.Context, srcAddr net.Addr, hostHe
 
 	dec := st.Policy.Evaluate(clientIP, hostOnly)
 	if !dec.Allowed {
-		g.stats.IncHTTP(false)
+		g.stats.RecordHTTP(OutcomePolicyDenied)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol: "http",
 			ClientIP: clientIPStr,
@@ -743,7 +743,7 @@ func (g *Gateway) CompleteHTTPRequest(ctx context.Context, err error) {
 	}
 	targetIP, reused, policyBlocked, reason, detail := reqState.snapshot()
 	if err == nil {
-		g.stats.IncHTTP(true)
+		g.stats.RecordHTTP(OutcomeAllowed)
 		d := reqState.hostHeader
 		if reused {
 			d = d + " (keep-alive reused)"
@@ -767,9 +767,9 @@ func (g *Gateway) CompleteHTTPRequest(ctx context.Context, err error) {
 		detail = err.Error()
 	}
 	if policyBlocked {
-		g.stats.IncHTTP(false)
+		g.stats.RecordHTTP(OutcomePolicyDenied)
 	} else {
-		g.stats.IncHTTP(false)
+		g.stats.RecordHTTP(OutcomeUpstreamFailed)
 	}
 	g.logStore.Record(logging.AccessEntry{
 		Protocol: "http",
@@ -786,7 +786,7 @@ func (g *Gateway) CompleteHTTPRequest(ctx context.Context, err error) {
 func (g *Gateway) RecordHTTPSPreAuthDeny(srcAddr net.Addr, reason string, detail string) {
 	clientIP, ipErr := policy.ExtractClientIP(srcAddr)
 	clientIPStr := formatAddr(srcAddr, clientIP, ipErr)
-	g.stats.IncHTTPS(false)
+	g.stats.RecordHTTPS(OutcomePolicyDenied)
 	g.logStore.Record(logging.AccessEntry{
 		Protocol: "https",
 		ClientIP: clientIPStr,
@@ -804,7 +804,7 @@ func (g *Gateway) BeginHTTPSConnection(srcAddr net.Addr, sni string) (context.Co
 	clientIPStr := formatAddr(srcAddr, clientIP, ipErr)
 
 	if st == nil || st.Policy == nil {
-		g.stats.IncHTTPS(false)
+		g.stats.RecordHTTPS(OutcomePolicyDenied)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol: "https",
 			ClientIP: clientIPStr,
@@ -817,7 +817,7 @@ func (g *Gateway) BeginHTTPSConnection(srcAddr net.Addr, sni string) (context.Co
 
 	dec := st.Policy.Evaluate(clientIP, sni)
 	if !dec.Allowed {
-		g.stats.IncHTTPS(false)
+		g.stats.RecordHTTPS(OutcomePolicyDenied)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol: "https",
 			ClientIP: clientIPStr,
@@ -848,7 +848,7 @@ func (g *Gateway) ResolveAndDialHTTPS(connCtx context.Context, lookupDomain stri
 
 	dstIP, err := st.UpstreamClient.LookupDomain(lookupDomain, st.PreferredVersion)
 	if err != nil {
-		g.stats.IncHTTPS(false)
+		g.stats.RecordHTTPS(OutcomeUpstreamFailed)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol: "https",
 			ClientIP: connState.clientIPStr,
@@ -861,7 +861,7 @@ func (g *Gateway) ResolveAndDialHTTPS(connCtx context.Context, lookupDomain stri
 	}
 
 	if allowed, reason := st.Policy.CheckDestinationIP(dstIP); !allowed {
-		g.stats.IncHTTPS(false)
+		g.stats.RecordHTTPS(OutcomePolicyDenied)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol: "https",
 			ClientIP: connState.clientIPStr,
@@ -876,7 +876,7 @@ func (g *Gateway) ResolveAndDialHTTPS(connCtx context.Context, lookupDomain stri
 	targetAddr := net.JoinHostPort(dstIP.String(), strconv.Itoa(port))
 	target, err := g.dialWithState(connCtx, st, targetAddr)
 	if err != nil {
-		g.stats.IncHTTPS(false)
+		g.stats.RecordHTTPS(OutcomeUpstreamFailed)
 		g.logStore.Record(logging.AccessEntry{
 			Protocol: "https",
 			ClientIP: connState.clientIPStr,
@@ -889,7 +889,7 @@ func (g *Gateway) ResolveAndDialHTTPS(connCtx context.Context, lookupDomain stri
 		return nil, dstIP.String(), err
 	}
 
-	g.stats.IncHTTPS(true)
+	g.stats.RecordHTTPS(OutcomeAllowed)
 	g.logStore.Record(logging.AccessEntry{
 		Protocol: "https",
 		ClientIP: connState.clientIPStr,
