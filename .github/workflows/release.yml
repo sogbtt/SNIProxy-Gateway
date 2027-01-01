@@ -24,15 +24,17 @@ jobs:
         id: info
         run: |
           if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
-            TAG="${{ github.event.release.tag_name }}"
+            RAW_TAG="${{ github.event.release.tag_name }}"
           else
-            TAG="${{ inputs.tag }}"
+            RAW_TAG="${{ inputs.tag }}"
           fi
+          CLEAN_TAG="${RAW_TAG#gateway-}"
           SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-7)"
           REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "tag=${CLEAN_TAG}" >> "$GITHUB_OUTPUT"
           echo "commit=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-          echo "image=ghcr.io/${REPO_LOWER}:${TAG}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${REPO_LOWER}:${CLEAN_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -113,4 +115,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "${{ steps.info.outputs.tag }}" release-assets/.env.example release-assets/* --clobber
+          gh release upload "${{ steps.info.outputs.release_tag }}" release-assets/.env.example release-assets/* --clobber
