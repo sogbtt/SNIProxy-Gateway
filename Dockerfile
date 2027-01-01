@@ -1,8 +1,9 @@
 FROM --platform=${BUILDPLATFORM:-linux/amd64} golang:1.27-alpine AS builder
 LABEL maintainer="SNIProxy-Gateway"
 
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+# 不要给 TARGETOS/TARGETARCH 写默认值，确保 BuildKit 按 --platform 自动注入目标架构
+ARG TARGETOS
+ARG TARGETARCH
 ARG VERSION=v0.1.0-beta.1
 ARG COMMIT=unknown
 # Go 1.27+ 已默认内置 goroutineleakprofile 与 jsonv2，勿设置 GOEXPERIMENT=goroutineleakprofile；
@@ -18,7 +19,7 @@ COPY . .
 RUN mkdir -p /out/etc/sniproxy-gateway /out/var/log/sniproxy-gateway /out/tmp \
     && chmod 1777 /out/tmp
 
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} GOEXPERIMENT=${GOEXPERIMENT} GOFLAGS=-buildvcs=false \
+RUN CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" GOEXPERIMENT=${GOEXPERIMENT} GOFLAGS=-buildvcs=false \
     go build -trimpath \
     -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" \
     -o /out/sniproxy ./cmd/sniproxy
