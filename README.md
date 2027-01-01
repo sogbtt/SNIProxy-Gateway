@@ -208,11 +208,11 @@ docker compose pull
    ```sh
    cd /opt/sniproxy-gateway
    sha256sum -c SHA256SUMS.txt --ignore-missing
-   docker load -i sniproxy-gateway-v0.1.0-beta.1-linux-amd64.tar
+   docker load -i sniproxy-gateway-v0.1.0-beta.2-linux-amd64.tar
    # ARM64 设备请替换为：
-   # docker load -i sniproxy-gateway-v0.1.0-beta.1-linux-arm64.tar
+   # docker load -i sniproxy-gateway-v0.1.0-beta.2-linux-arm64.tar
    ```
-4. 将 `.env` 中的 `GATEWAY_IMAGE` 改为导入的镜像标签（如 `sniproxy-gateway:v0.1.0-beta.1`）。
+4. 将 `.env` 中的 `GATEWAY_IMAGE` 改为导入的镜像标签（如 `sniproxy-gateway:v0.1.0-beta.2`）。
 
 </details>
 
@@ -222,7 +222,7 @@ docker compose pull
 
 ```ini
 # 如路由器地址、网段、网关 IP 或 LAN 接口不同，请修改对应项：
-GATEWAY_IMAGE=ghcr.io/sogbtt/sniproxy-gateway:v0.1.0-beta.1
+GATEWAY_IMAGE=ghcr.io/sogbtt/sniproxy-gateway:v0.1.0-beta.2
 GATEWAY_DATA_DIR=/opt/sniproxy-gateway
 OPENWRT_LAN_IFACE=br-lan
 LAN_SUBNET=192.168.1.0/24
