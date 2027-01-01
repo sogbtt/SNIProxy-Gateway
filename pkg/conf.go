@@ -101,6 +101,9 @@ type Config struct {
 
 	ACL []acl.ACL `yaml:"-"`
 
+	// GatewayHooks 为可选的严格隔离网关扩展钩子；为 nil 时保持上游原版行为。
+	GatewayHooks GatewayHooks `yaml:"-"`
+
 	sniDNSAliases map[string]string
 
 	DNSClient DNSClient    `yaml:"-"`

@@ -45,6 +45,32 @@ var passthruResponseHeaderKeys = [...]string{
 	"Vary",
 }
 
+// NewHTTPTransport 构建 HTTP 代理复用的出站 Transport。
+// 在严格网关模式下通过 GatewayHooks.DialHTTPUpstream 强制使用独立上游 DNS 并拦截非公网目标。
+func NewHTTPTransport(c *Config) *http.Transport {
+	return &http.Transport{
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 10,
+		MaxConnsPerHost:     0, // unlimited per-host concurrent connections
+		IdleConnTimeout:     90 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if c.GatewayHooks != nil && c.GatewayHooks.StrictMode() {
+				srcAddr, hostHeader := gatewayHTTPMetaFromContext(ctx)
+				return c.GatewayHooks.DialHTTPUpstream(ctx, network, addr, srcAddr, hostHeader)
+			}
+			return c.Dialer.Dial(network, addr)
+		},
+	}
+}
+
+// NewHTTPHandler 返回 HTTP 代理处理器，供服务端与本地端到端测试复用。
+func NewHTTPHandler(c *Config, l zerolog.Logger, transport *http.Transport) http.HandlerFunc {
+	if transport == nil {
+		transport = NewHTTPTransport(c)
+	}
+	return handle80(c, l, transport)
+}
+
 // RunHTTP starts the HTTP proxy server on the specified bind address.
 // The bind address should be in the format "0.0.0.0:80" or similar.
 // This function blocks and should typically be run in a goroutine.
@@ -53,25 +79,23 @@ func RunHTTP(c *Config, bind string, l zerolog.Logger) {
 	l = l.With().Str("service", "http").Str("listener", bind).Logger()
 
 	// Create transport once and reuse across requests for connection pooling
-	transport := &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 10,
-		MaxConnsPerHost:     0, // unlimited per-host concurrent connections
-		IdleConnTimeout:     90 * time.Second,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return c.Dialer.Dial(network, addr)
-		},
-	}
+	transport := NewHTTPTransport(c)
 
 	handler.HandleFunc("/", handle80(c, l, transport))
 
+	writeTimeout := HTTPWriteTimeout
+	if c.GatewayHooks != nil && c.GatewayHooks.StrictMode() {
+		// 严格网关模式不限制大文件流式下载的总写耗时，避免中断大文件与断点续传。
+		writeTimeout = 0
+	}
+
 	s := &http.Server{
-		Addr:           bind,
-		Handler:        handler,
-		ReadTimeout:    HTTPReadTimeout,
-		WriteTimeout:   HTTPWriteTimeout,
-		IdleTimeout:    60 * time.Second,
-		MaxHeaderBytes: 1 << 20,
+		Addr:              bind,
+		Handler:           handler,
+		ReadHeaderTimeout: HTTPReadTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	l.Info().Str("bind", bind).Msg("starting http server")
@@ -131,7 +155,15 @@ func (c *Config) isManagementPort(port string) bool {
 
 func handle80(c *Config, l zerolog.Logger, transport *http.Transport) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		c.ReceivedHTTP.Inc(1)
+		if c.ReceivedHTTP != nil {
+			c.ReceivedHTTP.Inc(1)
+		}
+
+		strict := c.GatewayHooks != nil && c.GatewayHooks.StrictMode()
+		if strict {
+			release := c.GatewayHooks.TrackConnection("http")
+			defer release()
+		}
 
 		// Get the TCP address from RemoteAddr
 		remoteAddr := r.RemoteAddr
@@ -139,40 +171,50 @@ func handle80(c *Config, l zerolog.Logger, transport *http.Transport) http.Handl
 		if err != nil {
 			host = remoteAddr
 		}
+		srcAddr := &net.TCPAddr{IP: net.ParseIP(strings.Trim(host, "[]"))}
 
-		connInfo := acl.ConnInfo{
-			SrcIP:  &net.TCPAddr{IP: net.ParseIP(host)},
-			Domain: r.Host,
-		}
-		if err := acl.MakeDecision(&connInfo, c.ACL); err != nil {
-			l.Error().Err(err).Msg("ACL decision failed")
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-			return
-		}
-		if connInfo.Decision == acl.Reject || connInfo.Decision == acl.OriginIP {
-			l.Info().Str("src_ip", remoteAddr).Msgf("rejected request")
-			http.Error(w, "Could not reach origin server", http.StatusForbidden)
-			return
-		}
-		// Refuse to proxy back into sniproxy itself. This used to be a string
-		// prefix test against the configured public IP, which meant a Host of
-		// 127.0.0.1, or any private address, was proxied happily. That let a
-		// client reach sniproxy's own loopback-bound listeners through the
-		// proxy, so binding the pprof endpoint to loopback protected nothing.
-		// The TLS path has always run this check after resolving the SNI.
-		if dstIP, self := dstIsSelf(c, r.Host); self {
-			if !c.AllowConnToLocal {
-				l.Warn().Str("host", r.Host).Msg("refusing to proxy to sniproxy itself or a local address")
-				http.Error(w, "Could not reach origin server", 404)
+		if strict {
+			allowed, _, reason := c.GatewayHooks.AuthorizeHTTP(srcAddr, r.Host)
+			if !allowed {
+				l.Warn().Str("src_ip", remoteAddr).Str("host", r.Host).Str("reason", reason).Msg("strict gateway rejected HTTP request")
+				http.Error(w, "Forbidden", http.StatusForbidden)
 				return
 			}
-			// allow_conn_to_local opts into proxying private destinations, but
-			// never into sniproxy's own diagnostic listeners: they carry no
-			// authentication of their own.
-			if _, port, err := net.SplitHostPort(r.Host); err == nil && c.isManagementPort(port) {
-				l.Warn().Str("host", r.Host).Str("dst", dstIP.String()).Msg("refusing to proxy to sniproxy's own diagnostic listener")
-				http.Error(w, "Could not reach origin server", 404)
+		} else {
+			connInfo := acl.ConnInfo{
+				SrcIP:  srcAddr,
+				Domain: r.Host,
+			}
+			if err := acl.MakeDecision(&connInfo, c.ACL); err != nil {
+				l.Error().Err(err).Msg("ACL decision failed")
+				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 				return
+			}
+			if connInfo.Decision == acl.Reject || connInfo.Decision == acl.OriginIP {
+				l.Info().Str("src_ip", remoteAddr).Msgf("rejected request")
+				http.Error(w, "Could not reach origin server", http.StatusForbidden)
+				return
+			}
+			// Refuse to proxy back into sniproxy itself. This used to be a string
+			// prefix test against the configured public IP, which meant a Host of
+			// 127.0.0.1, or any private address, was proxied happily. That let a
+			// client reach sniproxy's own loopback-bound listeners through the
+			// proxy, so binding the pprof endpoint to loopback protected nothing.
+			// The TLS path has always run this check after resolving the SNI.
+			if dstIP, self := dstIsSelf(c, r.Host); self {
+				if !c.AllowConnToLocal {
+					l.Warn().Str("host", r.Host).Msg("refusing to proxy to sniproxy itself or a local address")
+					http.Error(w, "Could not reach origin server", 404)
+					return
+				}
+				// allow_conn_to_local opts into proxying private destinations, but
+				// never into sniproxy's own diagnostic listeners: they carry no
+				// authentication of their own.
+				if _, port, err := net.SplitHostPort(r.Host); err == nil && c.isManagementPort(port) {
+					l.Warn().Str("host", r.Host).Str("dst", dstIP.String()).Msg("refusing to proxy to sniproxy's own diagnostic listener")
+					http.Error(w, "Could not reach origin server", 404)
+					return
+				}
 			}
 		}
 
@@ -187,19 +229,21 @@ func handle80(c *Config, l zerolog.Logger, transport *http.Transport) http.Handl
 		}
 
 		// Construct request to send to origin server
-		rr := http.Request{
-			Method:        r.Method,
-			URL:           r.URL,
-			Header:        hh,
-			Body:          r.Body,
-			ContentLength: r.ContentLength,
-			Close:         r.Close,
+		reqURL := *r.URL
+		reqURL.Scheme = "http"
+		reqURL.Host = r.Host
+
+		outReq := r.Clone(r.Context())
+		if strict {
+			outReq = outReq.WithContext(withGatewayHTTPMeta(r.Context(), srcAddr, r.Host))
 		}
-		rr.URL.Scheme = "http"
-		rr.URL.Host = r.Host
+		outReq.URL = &reqURL
+		outReq.Header = hh
+		outReq.Host = r.Host
+		outReq.RequestURI = ""
 
 		// Forward request to origin server
-		resp, err := transport.RoundTrip(&rr)
+		resp, err := transport.RoundTrip(outReq)
 		if err != nil {
 			l.Error().Err(err).Str("host", r.Host).Msg("failed to forward HTTP request")
 			http.Error(w, "Bad Gateway", http.StatusBadGateway)
@@ -216,7 +260,9 @@ func handle80(c *Config, l zerolog.Logger, transport *http.Transport) http.Handl
 				respH[hk] = hv
 			}
 		}
-		c.ProxiedHTTP.Inc(1)
+		if c.ProxiedHTTP != nil {
+			c.ProxiedHTTP.Inc(1)
+		}
 		w.WriteHeader(resp.StatusCode)
 
 		// Transfer response from origin server -> client
