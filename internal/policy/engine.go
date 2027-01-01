@@ -40,14 +40,6 @@ type compiledExactRule struct {
 	pattern string
 }
 
-type compiledWildcardRule struct {
-	id          string
-	pattern     string
-	baseDomain  string
-	dotSuffix   string // 形如 ".example.com"，确保严格按标签边界匹配
-	includeApex bool
-}
-
 type compiledClientRule struct {
 	id     string
 	name   string
@@ -55,17 +47,141 @@ type compiledClientRule struct {
 	prefix netip.Prefix
 }
 
+// suffixTrieNode 是基于倒序 DNS 标签的后缀字典树节点。
+// 用于实现 O(标签深度) 级别的通配符域名匹配（通常 2~5 次哈希查找），避免大规模规则时线性遍历。
+type suffixTrieNode struct {
+	children map[string]*suffixTrieNode
+	// 白名单匹配元数据（非 nil 表示 *.当前路径 为已启用白名单通配符）
+	allowRule *compiledExactRule
+	allowApex bool
+	// 黑名单匹配元数据（保留全部命中来源，支持多订阅源叠加与冲突追踪）
+	blockSources []RuleSource
+	blockApex    []RuleSource
+}
+
+func (n *suffixTrieNode) ensureChild(label string) *suffixTrieNode {
+	if n.children == nil {
+		n.children = make(map[string]*suffixTrieNode, 2)
+	}
+	child, ok := n.children[label]
+	if !ok {
+		child = &suffixTrieNode{}
+		n.children[label] = child
+	}
+	return child
+}
+
+func insertWildcardAllow(root *suffixTrieNode, baseDomain string, rule compiledExactRule, includeApex bool) {
+	node := root
+	labels := strings.Split(baseDomain, ".")
+	for i := len(labels) - 1; i >= 0; i-- {
+		node = node.ensureChild(labels[i])
+	}
+	if node.allowRule == nil {
+		rCopy := rule
+		node.allowRule = &rCopy
+	}
+	if includeApex {
+		node.allowApex = true
+	}
+}
+
+func matchWildcardAllow(root *suffixTrieNode, domain string) (compiledExactRule, bool) {
+	if root == nil || len(root.children) == 0 {
+		return compiledExactRule{}, false
+	}
+	node := root
+	labels := strings.Split(domain, ".")
+	var matched compiledExactRule
+	found := false
+	for i := len(labels) - 1; i >= 0; i-- {
+		next, ok := node.children[labels[i]]
+		if !ok {
+			break
+		}
+		node = next
+		// i > 0 表示后面还有子域标签（严格匹配 *.base）；i == 0 仅在 includeApex=true 时匹配根域本身
+		if node.allowRule != nil && (i > 0 || node.allowApex) {
+			matched = *node.allowRule
+			found = true
+		}
+	}
+	return matched, found
+}
+
+func insertWildcardBlock(root *suffixTrieNode, baseDomain string, src RuleSource, includeApex bool) {
+	node := root
+	labels := strings.Split(baseDomain, ".")
+	for i := len(labels) - 1; i >= 0; i-- {
+		node = node.ensureChild(labels[i])
+	}
+	if !containsSource(node.blockSources, src) {
+		node.blockSources = append(node.blockSources, src)
+	}
+	if includeApex && !containsSource(node.blockApex, src) {
+		node.blockApex = append(node.blockApex, src)
+	}
+}
+
+func matchWildcardBlock(root *suffixTrieNode, domain string) []RuleSource {
+	if root == nil || len(root.children) == 0 {
+		return nil
+	}
+	node := root
+	labels := strings.Split(domain, ".")
+	var hits []RuleSource
+	for i := len(labels) - 1; i >= 0; i-- {
+		next, ok := node.children[labels[i]]
+		if !ok {
+			break
+		}
+		node = next
+		if i > 0 && len(node.blockSources) > 0 {
+			hits = append(hits, node.blockSources...)
+		} else if i == 0 && len(node.blockApex) > 0 {
+			hits = append(hits, node.blockApex...)
+		}
+	}
+	return hits
+}
+
+func containsSource(list []RuleSource, cand RuleSource) bool {
+	for _, item := range list {
+		if item.SourceID == cand.SourceID && item.Pattern == cand.Pattern && item.MatchType == cand.MatchType {
+			return true
+		}
+	}
+	return false
+}
+
+func appendUniqueSources(dst []RuleSource, add []RuleSource) []RuleSource {
+	for _, s := range add {
+		if !containsSource(dst, s) {
+			dst = append(dst, s)
+		}
+	}
+	return dst
+}
+
 // Snapshot 是不可变的策略快照，通过 atomic.Pointer 实现无锁并发读取与原子热切换。
+// 优先级严格遵循：黑名单 > 白名单 > 默认拒绝。
 type Snapshot struct {
 	version       uint64
 	loadedAt      time.Time
 	exactRules    map[string]compiledExactRule
-	wildcardRules []compiledWildcardRule
-	clientRules   []compiledClientRule
-	selfIPs       map[netip.Addr]struct{}
+	wildcardCount int
+	allowTrie     *suffixTrieNode
+
+	blockExact         map[string][]RuleSource
+	blockWildcardCount int
+	blockTrie          *suffixTrieNode
+	blockExactByBase   map[string][]RuleSource // 用于 O(1) 检测通配符白名单下的精确黑名单冲突
+
+	clientRules []compiledClientRule
+	selfIPs     map[netip.Addr]struct{}
 }
 
-// Engine 是 DNS、HTTP、HTTPS 共享的严格白名单策略引擎。
+// Engine 是 DNS、HTTP、HTTPS 共享的严格策略引擎。
 // 未初始化（快照为 nil）时严格遵循 Fail-Closed，拒绝一切请求。
 type Engine struct {
 	snapshot atomic.Pointer[Snapshot]
@@ -80,11 +196,12 @@ func NewEngine() *Engine {
 // CompileSnapshot 校验并编译配置为不可变快照。任何规则非法均返回错误。
 func CompileSnapshot(cfg Config, version uint64) (*Snapshot, error) {
 	exact := make(map[string]compiledExactRule, len(cfg.Domains))
-	wildcards := make([]compiledWildcardRule, 0)
-	seenWildcards := make(map[string]struct{})
+	allowTrie := &suffixTrieNode{}
+	seenAllowWild := make(map[string]struct{})
+	allowWildCount := 0
 
 	for idx, rule := range cfg.Domains {
-		mt, normalizedPattern, baseDomain, err := parseDomainRule(rule)
+		mt, normalizedPattern, baseDomain, err := parseDomainRule(rule.Pattern, rule.MatchType)
 		if err != nil {
 			return nil, fmt.Errorf("domain rule #%d (%q): %w", idx+1, rule.Pattern, err)
 		}
@@ -102,17 +219,73 @@ func CompileSnapshot(cfg Config, version uint64) (*Snapshot, error) {
 				pattern: normalizedPattern,
 			}
 		case MatchWildcard:
-			if _, dup := seenWildcards[normalizedPattern]; dup {
-				continue
+			if _, dup := seenAllowWild[normalizedPattern]; !dup {
+				seenAllowWild[normalizedPattern] = struct{}{}
+				allowWildCount++
 			}
-			seenWildcards[normalizedPattern] = struct{}{}
-			wildcards = append(wildcards, compiledWildcardRule{
-				id:          ruleID,
-				pattern:     normalizedPattern,
-				baseDomain:  baseDomain,
-				dotSuffix:   "." + baseDomain,
-				includeApex: rule.IncludeApex,
-			})
+			insertWildcardAllow(allowTrie, baseDomain, compiledExactRule{
+				id:      ruleID,
+				pattern: normalizedPattern,
+			}, rule.IncludeApex)
+		}
+	}
+
+	blockExact := make(map[string][]RuleSource, len(cfg.Blacklist))
+	blockTrie := &suffixTrieNode{}
+	seenBlockWild := make(map[string]struct{})
+	blockWildCount := 0
+	blockExactByBase := make(map[string][]RuleSource)
+
+	for idx, rule := range cfg.Blacklist {
+		mt, normalizedPattern, baseDomain, err := parseDomainRule(rule.Pattern, rule.MatchType)
+		if err != nil {
+			return nil, fmt.Errorf("blacklist rule #%d (%q): %w", idx+1, rule.Pattern, err)
+		}
+		if !rule.Enabled {
+			continue
+		}
+		srcID := strings.TrimSpace(rule.SourceID)
+		if srcID == "" {
+			srcID = "local"
+		}
+		srcName := strings.TrimSpace(rule.SourceName)
+		if srcName == "" {
+			if srcID == "local" {
+				srcName = "本地规则"
+			} else {
+				srcName = srcID
+			}
+		}
+		ruleID := rule.ID
+		if ruleID == "" {
+			ruleID = fmt.Sprintf("block-%d", idx+1)
+		}
+		src := RuleSource{
+			SourceID:   srcID,
+			SourceName: srcName,
+			RuleID:     ruleID,
+			Pattern:    normalizedPattern,
+			MatchType:  mt,
+		}
+		switch mt {
+		case MatchExact:
+			if !containsSource(blockExact[normalizedPattern], src) {
+				blockExact[normalizedPattern] = append(blockExact[normalizedPattern], src)
+			}
+			// 登记所有父级域名后缀，以便快速检测通配符白名单 *.base 的精确冲突
+			labels := strings.Split(normalizedPattern, ".")
+			for i := 1; i < len(labels)-1; i++ {
+				parent := strings.Join(labels[i:], ".")
+				if len(blockExactByBase[parent]) < 32 && !containsSource(blockExactByBase[parent], src) {
+					blockExactByBase[parent] = append(blockExactByBase[parent], src)
+				}
+			}
+		case MatchWildcard:
+			if _, dup := seenBlockWild[normalizedPattern]; !dup {
+				seenBlockWild[normalizedPattern] = struct{}{}
+				blockWildCount++
+			}
+			insertWildcardBlock(blockTrie, baseDomain, src, rule.IncludeApex)
 		}
 	}
 
@@ -163,12 +336,17 @@ func CompileSnapshot(cfg Config, version uint64) (*Snapshot, error) {
 	}
 
 	return &Snapshot{
-		version:       version,
-		loadedAt:      time.Now().UTC(),
-		exactRules:    exact,
-		wildcardRules: wildcards,
-		clientRules:   clients,
-		selfIPs:       selfIPs,
+		version:            version,
+		loadedAt:           time.Now().UTC(),
+		exactRules:         exact,
+		wildcardCount:      allowWildCount,
+		allowTrie:          allowTrie,
+		blockExact:         blockExact,
+		blockWildcardCount: blockWildCount,
+		blockTrie:          blockTrie,
+		blockExactByBase:   blockExactByBase,
+		clientRules:        clients,
+		selfIPs:            selfIPs,
 	}, nil
 }
 
@@ -185,13 +363,12 @@ func (e *Engine) Apply(cfg Config) error {
 }
 
 // CompileNextSnapshot 分配下一个单调递增版本号并编译不可变策略快照，但不立即切换。
-// 供上层协调器与配置、上游 DNS 客户端一起打包进单一原子 RuntimeState 后同步生效。
 func (e *Engine) CompileNextSnapshot(cfg Config) (*Snapshot, error) {
 	nextVer := e.version.Add(1)
 	return CompileSnapshot(cfg, nextVer)
 }
 
-// StoreSnapshot 将已编译好的不可变快照写入引擎（用于与外部 RuntimeState 保持同一快照指针）。
+// StoreSnapshot 将已编译好的不可变快照写入引擎。
 func (e *Engine) StoreSnapshot(snap *Snapshot) {
 	e.snapshot.Store(snap)
 }
@@ -215,11 +392,13 @@ func (s *Snapshot) Stats() Stats {
 		return Stats{}
 	}
 	return Stats{
-		Version:              s.version,
-		LoadedAt:             s.loadedAt,
-		EnabledExactCount:    len(s.exactRules),
-		EnabledWildcardCount: len(s.wildcardRules),
-		EnabledClientCount:   len(s.clientRules),
+		Version:                       s.version,
+		LoadedAt:                      s.loadedAt,
+		EnabledExactCount:             len(s.exactRules),
+		EnabledWildcardCount:          s.wildcardCount,
+		EnabledBlacklistExactCount:    len(s.blockExact),
+		EnabledBlacklistWildcardCount: s.blockWildcardCount,
+		EnabledClientCount:            len(s.clientRules),
 	}
 }
 
@@ -241,12 +420,87 @@ func (s *Snapshot) EvaluateClient(srcIP netip.Addr) Decision {
 	return s.checkClient(srcIP)
 }
 
-// Evaluate 对来源客户端 IP 与目标域名执行统一的严格白名单判定。
+// CheckBlacklist 检查归一化域名是否命中当前快照中的任意有效黑名单（精确 + 通配符后缀树）。
+func (s *Snapshot) CheckBlacklist(normDomain string) []RuleSource {
+	if s == nil {
+		return nil
+	}
+	var hits []RuleSource
+	if exactHits, ok := s.blockExact[normDomain]; ok {
+		hits = appendUniqueSources(hits, exactHits)
+	}
+	if wildHits := matchWildcardBlock(s.blockTrie, normDomain); len(wildHits) > 0 {
+		hits = appendUniqueSources(hits, wildHits)
+	}
+	return hits
+}
+
+// CheckWhitelistRuleConflict 检查一条白名单规则是否被当前快照中的有效黑名单覆盖或产生冲突。
+func (s *Snapshot) CheckWhitelistRuleConflict(rule DomainRule) ConflictInfo {
+	if s == nil {
+		return ConflictInfo{}
+	}
+	mt, _, baseDomain, err := parseDomainRule(rule.Pattern, rule.MatchType)
+	if err != nil {
+		return ConflictInfo{}
+	}
+
+	if mt == MatchExact {
+		hits := s.CheckBlacklist(baseDomain)
+		if len(hits) == 0 {
+			return ConflictInfo{}
+		}
+		return ConflictInfo{
+			OverriddenByBlacklist: true,
+			FullOverride:          true,
+			BlacklistRules:        hits,
+		}
+	}
+
+	// 通配符白名单 *.baseDomain：
+	// 1. 若黑名单存在覆盖 *.baseDomain 的通配符规则（*.baseDomain 或 *.parent），视为完全覆盖；
+	// 2. 若黑名单存在 baseDomain 下的精确子域名规则，视为部分覆盖冲突。
+	var fullHits []RuleSource
+	var partialHits []RuleSource
+
+	// 用一个虚拟子域 probe.<baseDomain> 检查是否存在覆盖整个通配符段的黑名单通配符
+	probe := "probe-check." + baseDomain
+	if wildHits := matchWildcardBlock(s.blockTrie, probe); len(wildHits) > 0 {
+		fullHits = appendUniqueSources(fullHits, wildHits)
+	}
+	if rule.IncludeApex {
+		if apexHits := s.CheckBlacklist(baseDomain); len(apexHits) > 0 {
+			partialHits = appendUniqueSources(partialHits, apexHits)
+		}
+	}
+	if exactSubHits, ok := s.blockExactByBase[baseDomain]; ok {
+		partialHits = appendUniqueSources(partialHits, exactSubHits)
+	}
+
+	if len(fullHits) > 0 {
+		return ConflictInfo{
+			OverriddenByBlacklist: true,
+			FullOverride:          true,
+			BlacklistRules:        appendUniqueSources(fullHits, partialHits),
+		}
+	}
+	if len(partialHits) > 0 {
+		return ConflictInfo{
+			OverriddenByBlacklist: true,
+			FullOverride:          false,
+			BlacklistRules:        partialHits,
+		}
+	}
+	return ConflictInfo{}
+}
+
+// Evaluate 对来源客户端 IP 与目标域名执行统一的分级策略判定：
+// 客户端校验 -> 黑名单（精确/通配符后缀树） -> 白名单（精确/通配符后缀树） -> 默认拒绝（待授权）。
 func (e *Engine) Evaluate(srcIP netip.Addr, rawDomain string) Decision {
 	return e.snapshot.Load().Evaluate(srcIP, rawDomain)
 }
 
-// Evaluate 在当前不可变快照上执行来源客户端与目标域名的统一严格白名单判定。
+// Evaluate 在当前不可变快照上执行统一分级策略判定。
 func (s *Snapshot) Evaluate(srcIP netip.Addr, rawDomain string) Decision {
 	if s == nil {
 		return Decision{Allowed: false, Action: ActionDeny, Reason: ReasonPolicyUninitialized}
@@ -267,7 +521,22 @@ func (s *Snapshot) Evaluate(srcIP netip.Addr, rawDomain string) Decision {
 		}
 	}
 
-	if len(s.exactRules) == 0 && len(s.wildcardRules) == 0 {
+	// 黑名单优先级高于白名单：无论精确或通配符组合，只要命中任意黑名单必须强制拦截。
+	if blockHits := s.CheckBlacklist(norm); len(blockHits) > 0 {
+		primary := blockHits[0]
+		return Decision{
+			Allowed:          false,
+			Action:           ActionDeny,
+			Reason:           ReasonBlacklisted,
+			NormalizedDomain: norm,
+			MatchedRuleID:    primary.RuleID,
+			MatchedPattern:   primary.Pattern,
+			MatchedClient:    clientDec.MatchedClient,
+			BlacklistSources: blockHits,
+		}
+	}
+
+	if len(s.exactRules) == 0 && s.wildcardCount == 0 {
 		return Decision{
 			Allowed:          false,
 			Action:           ActionDeny,
@@ -289,17 +558,15 @@ func (s *Snapshot) Evaluate(srcIP netip.Addr, rawDomain string) Decision {
 		}
 	}
 
-	for _, w := range s.wildcardRules {
-		if strings.HasSuffix(norm, w.dotSuffix) || (w.includeApex && norm == w.baseDomain) {
-			return Decision{
-				Allowed:          true,
-				Action:           ActionAllow,
-				Reason:           ReasonAllowed,
-				NormalizedDomain: norm,
-				MatchedRuleID:    w.id,
-				MatchedPattern:   w.pattern,
-				MatchedClient:    clientDec.MatchedClient,
-			}
+	if rule, ok := matchWildcardAllow(s.allowTrie, norm); ok {
+		return Decision{
+			Allowed:          true,
+			Action:           ActionAllow,
+			Reason:           ReasonAllowed,
+			NormalizedDomain: norm,
+			MatchedRuleID:    rule.id,
+			MatchedPattern:   rule.pattern,
+			MatchedClient:    clientDec.MatchedClient,
 		}
 	}
 
@@ -429,18 +696,15 @@ func NormalizeDomain(raw string) (string, error) {
 	if s == "" {
 		return "", fmt.Errorf("empty domain")
 	}
-	// 仅剥离单个根点，保留连续点以便下方严格校验拒绝。
 	if strings.HasSuffix(s, ".") {
 		s = s[:len(s)-1]
 	}
 	if s == "" || len(s) > 253 {
 		return "", fmt.Errorf("invalid domain length")
 	}
-	// 禁止 IP 字面量冒充域名
 	if _, err := netip.ParseAddr(strings.Trim(s, "[]")); err == nil {
 		return "", fmt.Errorf("IP literal is not a valid domain")
 	}
-	// 禁止包含端口或其他非法字符
 	if strings.ContainsAny(s, ":/\\ \t\r\n*") {
 		return "", fmt.Errorf("domain contains invalid characters")
 	}
@@ -462,7 +726,6 @@ func NormalizeDomain(raw string) (string, error) {
 			}
 		}
 	}
-	// 顶级域不能全为纯数字（防止类似 127.0.0.1 或非标准数字结尾绕过）
 	tld := labels[len(labels)-1]
 	allDigits := true
 	for i := 0; i < len(tld); i++ {
@@ -477,13 +740,18 @@ func NormalizeDomain(raw string) (string, error) {
 	return s, nil
 }
 
+// NormalizeRulePattern 规范化一条用户或订阅输入的域名规则（支持 exact 与 *.example.com）。
+func NormalizeRulePattern(raw string, explicit MatchType) (MatchType, string, error) {
+	mt, norm, _, err := parseDomainRule(raw, explicit)
+	return mt, norm, err
+}
+
 // ExtractHostWithoutPort 从 HTTP Host 头中剥离可选端口并返回主机名。
 func ExtractHostWithoutPort(rawHost string) (string, error) {
 	rawHost = strings.TrimSpace(rawHost)
 	if rawHost == "" {
 		return "", fmt.Errorf("empty host")
 	}
-	// IPv6 字面量或 host:port
 	if strings.HasPrefix(rawHost, "[") {
 		if host, _, err := net.SplitHostPort(rawHost); err == nil {
 			return host, nil
@@ -498,18 +766,17 @@ func ExtractHostWithoutPort(rawHost string) (string, error) {
 		return host, nil
 	}
 	if strings.Contains(rawHost, ":") {
-		// 多冒号但无中括号（如裸 IPv6）
 		return rawHost, nil
 	}
 	return rawHost, nil
 }
 
-func parseDomainRule(rule DomainRule) (MatchType, string, string, error) {
-	p := strings.ToLower(strings.TrimSpace(rule.Pattern))
+func parseDomainRule(rawPattern string, explicit MatchType) (MatchType, string, string, error) {
+	p := strings.ToLower(strings.TrimSpace(rawPattern))
 	if p == "" {
 		return "", "", "", fmt.Errorf("empty pattern")
 	}
-	mt := rule.MatchType
+	mt := explicit
 	if mt == "" {
 		if strings.HasPrefix(p, "*.") {
 			mt = MatchWildcard
@@ -551,7 +818,6 @@ func parseClientCIDR(raw string) (netip.Prefix, error) {
 		if err != nil {
 			return netip.Prefix{}, err
 		}
-		// 规范化前缀地址，确保 Unmap 一致
 		addr := p.Addr().Unmap()
 		bits := p.Bits()
 		if p.Addr().Is4In6() && bits >= 96 {
