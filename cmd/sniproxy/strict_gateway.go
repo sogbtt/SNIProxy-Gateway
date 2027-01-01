@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata" // 内嵌标准 IANA 时区库，确保 scratch 容器内 TZ=Asia/Shanghai 始终有效
 
 	prometheusmetrics "github.com/deathowl/go-metrics-prometheus"
 	"github.com/mosajjal/sniproxy/v2/internal/gateway"

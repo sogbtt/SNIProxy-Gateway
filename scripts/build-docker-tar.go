@@ -15,6 +15,7 @@ package main
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"crypto/sha256"
 	"crypto/x509"
@@ -76,6 +77,7 @@ func main() {
 	arch := flag.String("arch", "amd64", "target linux architecture: amd64 or arm64")
 	binaryPath := flag.String("binary", "", "path to compiled static linux ELF binary")
 	caBundlePath := flag.String("ca-bundle", "", "path to Mozilla/system PEM CA bundle")
+	zoneinfoZip := flag.String("zoneinfo-zip", "", "path to Go standard lib/time/zoneinfo.zip for Asia/Shanghai & UTC TZif")
 	repo := flag.String("repo", "sniproxy-gateway", "docker image repository name")
 	version := flag.String("version", "v0.1.0-test", "image version tag")
 	commit := flag.String("commit", "unknown", "git commit SHA")
@@ -109,11 +111,23 @@ func main() {
 		}
 	}
 
+	var shanghaiTZ, utcTZ []byte
+	if strings.TrimSpace(*zoneinfoZip) != "" {
+		shanghaiTZ, err = readFileFromZip(*zoneinfoZip, "Asia/Shanghai")
+		if err != nil {
+			fatalf("read Asia/Shanghai from %q: %v", *zoneinfoZip, err)
+		}
+		utcTZ, err = readFileFromZip(*zoneinfoZip, "UTC")
+		if err != nil {
+			fatalf("read UTC from %q: %v", *zoneinfoZip, err)
+		}
+	}
+
 	now := time.Now().UTC().Truncate(time.Second)
 	created := now.Format(time.RFC3339)
 
 	// 1. 构建未压缩 rootfs layer.tar
-	layerBytes, err := buildLayerTar(binBytes, caBytes, now)
+	layerBytes, err := buildLayerTar(binBytes, caBytes, shanghaiTZ, utcTZ, now)
 	if err != nil {
 		fatalf("build layer.tar: %v", err)
 	}
@@ -124,6 +138,7 @@ func main() {
 		Env: []string{
 			"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 			"SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+			"TZ=Asia/Shanghai",
 			"NO_COLOR=true",
 		},
 		Entrypoint: []string{"/sniproxy"},
@@ -263,7 +278,7 @@ func main() {
 	}
 
 	// 5. 立即重读生成的 .tar 文件做端到端完整性自检
-	if err := verifyDockerTar(*output, *arch, len(caBytes) > 0); err != nil {
+	if err := verifyDockerTar(*output, *arch, len(caBytes) > 0, len(shanghaiTZ) > 0); err != nil {
 		fatalf("post-build verification failed for %s: %v", *output, err)
 	}
 
@@ -278,7 +293,7 @@ func main() {
 	fmt.Printf("     LayerDiff:  sha256:%s\n", layerSum)
 }
 
-func buildLayerTar(binBytes, caBytes []byte, modTime time.Time) ([]byte, error) {
+func buildLayerTar(binBytes, caBytes, shanghaiTZ, utcTZ []byte, modTime time.Time) ([]byte, error) {
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 
@@ -322,6 +337,10 @@ func buildLayerTar(binBytes, caBytes []byte, modTime time.Time) ([]byte, error) 
 		{"etc/sniproxy-gateway/", 0o755},
 		{"etc/ssl/", 0o755},
 		{"etc/ssl/certs/", 0o755},
+		{"usr/", 0o755},
+		{"usr/share/", 0o755},
+		{"usr/share/zoneinfo/", 0o755},
+		{"usr/share/zoneinfo/Asia/", 0o755},
 		{"var/", 0o755},
 		{"var/log/", 0o755},
 		{"var/log/sniproxy-gateway/", 0o755},
@@ -341,11 +360,50 @@ func buildLayerTar(binBytes, caBytes []byte, modTime time.Time) ([]byte, error) 
 			return nil, err
 		}
 	}
+	if len(shanghaiTZ) > 0 {
+		if err := addFile("usr/share/zoneinfo/Asia/Shanghai", 0o644, shanghaiTZ); err != nil {
+			return nil, err
+		}
+		if err := addFile("etc/localtime", 0o644, shanghaiTZ); err != nil {
+			return nil, err
+		}
+	}
+	if len(utcTZ) > 0 {
+		if err := addFile("usr/share/zoneinfo/UTC", 0o644, utcTZ); err != nil {
+			return nil, err
+		}
+	}
 
 	if err := tw.Close(); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+func readFileFromZip(zipPath, target string) ([]byte, error) {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = zr.Close() }()
+	for _, f := range zr.File {
+		if f.Name == target {
+			rc, err := f.Open()
+			if err != nil {
+				return nil, err
+			}
+			defer func() { _ = rc.Close() }()
+			data, err := io.ReadAll(rc)
+			if err != nil {
+				return nil, err
+			}
+			if len(data) < 4 || string(data[:4]) != "TZif" {
+				return nil, fmt.Errorf("%s is not a valid TZif file", target)
+			}
+			return data, nil
+		}
+	}
+	return nil, fmt.Errorf("%s not found in %s", target, zipPath)
 }
 
 func verifyStaticLinuxELF(data []byte, arch string) error {
@@ -376,7 +434,7 @@ func verifyStaticLinuxELF(data []byte, arch string) error {
 	return nil
 }
 
-func verifyDockerTar(tarPath, expectedArch string, expectCA bool) error {
+func verifyDockerTar(tarPath, expectedArch string, expectCA bool, expectTZ bool) error {
 	f, err := os.Open(tarPath)
 	if err != nil {
 		return err
@@ -440,9 +498,9 @@ func verifyDockerTar(tarPath, expectedArch string, expectCA bool) error {
 		return fmt.Errorf("layer diff_id mismatch: actual %s != config %s", actualDiffID, imgCfg.RootFS.DiffIDs[0])
 	}
 
-	// 检查 layer.tar 内部文件：/sniproxy (0755, 正确 ELF 架构) 及 CA 证书
+	// 检查 layer.tar 内部文件：/sniproxy (0755, 正确 ELF 架构)、CA 证书与 Asia/Shanghai 时区
 	ltr := tar.NewReader(bytes.NewReader(layerRaw))
-	var foundBin, foundCA bool
+	var foundBin, foundCA, foundTZ bool
 	for {
 		hdr, err := ltr.Next()
 		if err == io.EOF {
@@ -474,6 +532,15 @@ func verifyDockerTar(tarPath, expectedArch string, expectCA bool) error {
 				return fmt.Errorf("embedded ca-certificates.crt is invalid")
 			}
 			foundCA = true
+		case "usr/share/zoneinfo/Asia/Shanghai":
+			b, err := io.ReadAll(ltr)
+			if err != nil {
+				return err
+			}
+			if len(b) < 4 || string(b[:4]) != "TZif" {
+				return fmt.Errorf("embedded Asia/Shanghai zoneinfo is invalid")
+			}
+			foundTZ = true
 		}
 	}
 	if !foundBin {
@@ -481,6 +548,9 @@ func verifyDockerTar(tarPath, expectedArch string, expectCA bool) error {
 	}
 	if expectCA && !foundCA {
 		return fmt.Errorf("layer.tar missing ca-certificates.crt")
+	}
+	if expectTZ && !foundTZ {
+		return fmt.Errorf("layer.tar missing usr/share/zoneinfo/Asia/Shanghai")
 	}
 	return nil
 }
