@@ -13,7 +13,7 @@
 | `dist/SHA256SUMS.txt` | 镜像 tar 文件 SHA-256 校验值 |
 | `deployments/docker/gateway.minimal.yaml` | 最简可运行严格白名单配置（单容器、默认拒绝） |
 | `deployments/docker/docker-compose.yml` | Macvlan + Bridge 双网卡基础 Compose 模板 |
-| `deployments/docker/docker-compose.gw-priority.yml` | Docker >= 28.0 & Compose >= v2.33 显式 `gw_priority` 覆盖模板 |
+| `deployments/docker/docker-compose.gw-priority.yml` | Docker >= 28.0 & Compose >= v2.33.1 显式 `gw_priority` 覆盖模板 |
 | `deployments/openwrt/setup-network.sh` | 只读前置检查脚本（不修改任何路由器配置） |
 | `deployments/openwrt/verify-network.sh` | 兼容 `scratch` 镜像的内核路由与隔离验证脚本 |
 
@@ -74,7 +74,7 @@ sh deployments/openwrt/setup-network.sh
 
 ### 5. 启动单容器（Macvlan + Bridge 双网卡）
 
-- **情况 A：Docker Engine >= 28.0.0 且 Docker Compose >= v2.33.0**（支持 `gw_priority`，推荐）：
+- **情况 A：Docker Engine >= 28.0.0 且 Docker Compose >= v2.33.1**（支持 `gw_priority`，推荐）：
   ```sh
   GATEWAY_DATA_DIR=/opt/sniproxy-gateway docker compose \
     -f deployments/docker/docker-compose.yml \

@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/rs/zerolog"
 	"gopkg.in/yaml.v3"
 )
 
@@ -90,55 +89,79 @@ func SaveConfigFile(path string, cfg *Config) error {
 
 // ApplyAndPersist 先校验并编译新的 RuntimeState（禁止含必须重启字段），
 // 若绑定了配置文件路径则先原子落盘，落盘成功后再原子切换内存快照，确保内存与磁盘强一致。
+// 与 ReloadFromFile(SIGHUP) 共用同一把 reloadMu 串行锁。
 func (g *Gateway) ApplyAndPersist(newCfg *Config) error {
-	if newCfg == nil {
-		err := fmt.Errorf("cannot apply nil gateway config")
-		g.stats.RecordReload(err)
-		return err
-	}
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+	return g.applyConfigLocked(newCfg, true)
+}
 
+// MutateAndPersist 在 reloadMu 串行锁内读取当前生效配置副本、执行变更回调、校验、原子落盘并切换内存快照。
+// 供管理后台增删改规则与热更新设置使用，与 SIGHUP 热加载严格串行，杜绝旧配置覆盖新配置。
+func (g *Gateway) MutateAndPersist(mutate func(cur *Config) (*Config, error)) (*Config, error) {
+	if mutate == nil {
+		return nil, fmt.Errorf("mutate callback is nil")
+	}
 	g.reloadMu.Lock()
 	defer g.reloadMu.Unlock()
 
-	cp := newCfg.Clone()
+	st := g.state.Load()
+	if st == nil || st.Config == nil {
+		return nil, fmt.Errorf("gateway config is not initialized")
+	}
+	nextCfg, err := mutate(st.Config.Clone())
+	if err != nil {
+		return nil, err
+	}
+	if err := g.applyConfigLocked(nextCfg, true); err != nil {
+		return nil, err
+	}
+	return g.state.Load().Config.Clone(), nil
+}
+
+// SaveForRestart 在 reloadMu 串行锁内保存包含必须重启字段的配置至磁盘，不篡改当前运行中内存态，
+// 并明确记录 PendingRestartFields 以便前端提示用户重启容器生效。
+func (g *Gateway) SaveForRestart(mutate func(cur *Config) (*Config, error)) ([]string, error) {
+	if mutate == nil {
+		return nil, fmt.Errorf("mutate callback is nil")
+	}
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+
+	st := g.state.Load()
+	if st == nil || st.Config == nil {
+		return nil, fmt.Errorf("gateway config is not initialized")
+	}
+	base := st.Config.Clone()
+	nextCfg, err := mutate(base)
+	if err != nil {
+		return nil, err
+	}
+	if nextCfg == nil {
+		return nil, fmt.Errorf("mutated config is nil")
+	}
+	cp := nextCfg.Clone()
 	cp.normalizeDefaults()
 	if err := cp.Validate(); err != nil {
-		g.stats.RecordReload(err)
-		return err
+		return nil, err
 	}
-
-	if cur := g.state.Load(); cur != nil && cur.Config != nil {
-		if restartFields := DetectRestartRequiredChanges(cur.Config, cp); len(restartFields) > 0 {
-			err := &RestartRequiredError{Fields: restartFields}
-			g.stats.RecordReload(err)
-			return err
+	restartFields := DetectRestartRequiredChanges(st.Config, cp)
+	if len(restartFields) == 0 {
+		// 实际未改动需重启字段，直接走热更新并落盘
+		if err := g.applyConfigLocked(cp, true); err != nil {
+			return nil, err
 		}
+		return nil, nil
 	}
-
-	nextState, err := g.compileRuntimeState(cp, g.proxyCfg)
-	if err != nil {
-		g.stats.RecordReload(err)
-		return err
+	if g.configPath == "" {
+		return restartFields, fmt.Errorf("gateway has no config file path bound for restart persistence")
 	}
-
-	if g.configPath != "" {
-		if err := SaveConfigFile(g.configPath, cp); err != nil {
-			g.stats.RecordReload(err)
-			return err
-		}
+	if err := SaveConfigFile(g.configPath, cp); err != nil {
+		return restartFields, err
 	}
-
-	prevState := g.state.Swap(nextState)
-	g.policyEngine.StoreSnapshot(nextState.Policy)
-	zerolog.SetGlobalLevel(nextState.LogLevel)
-	if prevState != nil && prevState.HTTPTransport != nil {
-		prevState.HTTPTransport.CloseIdleConnections()
-	}
-	if g.logStore != nil {
-		g.logStore.SetRetention(cp.Logging.RetentionDuration())
-	}
-	g.stats.RecordReload(nil)
-	return nil
+	// 仅落盘待重启，绝不修改内存态假生效，同时记录待重启字段状态
+	g.stats.RecordReload(&RestartRequiredError{Fields: restartFields})
+	return restartFields, nil
 }
 
 // ExportConfigYAML 导出当前生效配置的 YAML（用于第三阶段备份与审计，不含管理员凭据）。

@@ -30,6 +30,13 @@ if (-not $caBundle) {
 }
 Write-Host "Using CA bundle: $caBundle"
 
+$goroot = (go env GOROOT).Trim()
+$zoneinfoZip = Join-Path $goroot "lib\time\zoneinfo.zip"
+if (-not (Test-Path $zoneinfoZip)) {
+    throw "未找到 Go 标准时区库: $zoneinfoZip"
+}
+Write-Host "Using zoneinfo zip: $zoneinfoZip"
+
 $fullOutDir = Join-Path $repoRoot $OutDir
 New-Item -ItemType Directory -Force -Path $fullOutDir | Out-Null
 
@@ -53,6 +60,7 @@ foreach ($arch in @("amd64", "arm64")) {
         -arch $arch `
         -binary $binPath `
         -ca-bundle $caBundle `
+        -zoneinfo-zip $zoneinfoZip `
         -repo "sniproxy-gateway" `
         -version $Version `
         -commit $commit `
