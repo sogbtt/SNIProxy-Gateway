@@ -9,6 +9,7 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"github.com/miekg/dns"
 	"github.com/mosajjal/sniproxy/v2/internal/logging"
 	"github.com/mosajjal/sniproxy/v2/internal/policy"
+	"github.com/mosajjal/sniproxy/v2/internal/subscription"
 	sniproxy "github.com/mosajjal/sniproxy/v2/pkg"
 	"github.com/rcrowley/go-metrics"
 	"github.com/rs/zerolog"
@@ -126,21 +128,41 @@ func WithConfigPath(path string) Option {
 	}
 }
 
+// WithSubscriptionCacheDir 指定远程黑名单订阅本地缓存目录（留空则默认位于配置文件同级 subscriptions/ 下）。
+func WithSubscriptionCacheDir(dir string) Option {
+	return func(g *Gateway) {
+		g.subCacheDir = strings.TrimSpace(dir)
+	}
+}
+
+// WithSubscriptionTestOptions 仅用于可控自动化测试（如允许本地 httptest HTTP 订阅源）。
+func WithSubscriptionTestOptions(allowHTTP, allowPrivate bool) Option {
+	return func(g *Gateway) {
+		g.subAllowHTTPTest = allowHTTP
+		g.subAllowPrivateTest = allowPrivate
+	}
+}
+
 // Gateway 是严格白名单隔离网关的核心协调器，实现 sniproxy.GatewayHooks。
 // 所有安全策略、客户端白名单、目标 IP 拦截与上游 DNS 均在服务对外监听前同步完成初始化。
 type Gateway struct {
-	configPath        string
-	logger            zerolog.Logger
-	policyEngine      *policy.Engine
-	logStore          *logging.Store
-	stats             *Stats
-	state             atomic.Pointer[RuntimeState]
-	proxyCfg          *sniproxy.Config
-	selfIPs           []netip.Addr
-	overrideResolver  rdns.Resolver
-	overrideDialer    proxy.Dialer
-	reloadMu          sync.Mutex
-	pendingRestartCfg *Config // 受 reloadMu 保护：记录已落盘但需重启才生效的磁盘配置，防止被后续热更新覆盖
+	configPath          string
+	subCacheDir         string
+	subAllowHTTPTest    bool
+	subAllowPrivateTest bool
+	logger              zerolog.Logger
+	policyEngine        *policy.Engine
+	logStore            *logging.Store
+	subMgr              *subscription.Manager
+	connCheck           ConnectivityTracker
+	stats               *Stats
+	state               atomic.Pointer[RuntimeState]
+	proxyCfg            *sniproxy.Config
+	selfIPs             []netip.Addr
+	overrideResolver    rdns.Resolver
+	overrideDialer      proxy.Dialer
+	reloadMu            sync.Mutex
+	pendingRestartCfg   *Config // 受 reloadMu 保护：记录已落盘但需重启才生效的磁盘配置，防止被后续热更新覆盖
 }
 
 // NewFromFile 从 YAML 配置文件同步初始化严格模式网关。
@@ -197,6 +219,36 @@ func New(cfg *Config, opts ...Option) (*Gateway, error) {
 	}
 	g.proxyCfg = baseCfg
 	g.selfIPs = selfIPs
+
+	// 初始化远程黑名单订阅管理器（立即加载本地缓存，不阻塞等待远程网络）
+	cacheDir := g.subCacheDir
+	if cacheDir == "" && g.configPath != "" {
+		cacheDir = filepath.Join(filepath.Dir(g.configPath), "subscriptions")
+	}
+	subMgr, err := subscription.NewManager(subscription.Options{
+		CacheDir:         cacheDir,
+		Logger:           g.logger,
+		SelfIPs:          g.selfIPs,
+		AllowHTTPForTest: g.subAllowHTTPTest,
+		AllowPrivateTest: g.subAllowPrivateTest,
+		SOCKS5DialerFn: func() (proxy.Dialer, bool, error) {
+			st := g.state.Load()
+			if st == nil {
+				return nil, false, errors.New("gateway runtime state not ready")
+			}
+			return st.Dialer, st.UseSOCKS5, nil
+		},
+		OnRulesUpdated: func() {
+			if err := g.RebuildPolicyFromSubscriptions(); err != nil {
+				g.logger.Error().Err(err).Msg("failed to rebuild policy snapshot after subscription update")
+			}
+		},
+	}, cfgCopy.Subscriptions)
+	if err != nil {
+		_ = logStore.Close()
+		return nil, fmt.Errorf("failed to initialize subscription manager: %w", err)
+	}
+	g.subMgr = subMgr
 
 	// 构建初始统一不可变 RuntimeState（策略 + 配置 + 独立上游 DNS + 严格 Dialer 同版本同步初始化）
 	initialState, err := g.compileRuntimeState(cfgCopy, baseCfg)
@@ -330,7 +382,17 @@ func (g *Gateway) compileRuntimeState(cfg *Config, baseCfg *sniproxy.Config) (*R
 	if err != nil {
 		return nil, err
 	}
-	snap, err := g.policyEngine.CompileNextSnapshot(cfg.ToPolicyConfig(g.selfIPs))
+	pCfg := cfg.ToPolicyConfig(g.selfIPs)
+	if g.subMgr != nil {
+		subRules := g.subMgr.EffectiveRules()
+		if len(subRules) > 0 {
+			combined := make([]policy.BlacklistRule, 0, len(pCfg.Blacklist)+len(subRules))
+			combined = append(combined, pCfg.Blacklist...)
+			combined = append(combined, subRules...)
+			pCfg.Blacklist = combined
+		}
+	}
+	snap, err := g.policyEngine.CompileNextSnapshot(pCfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to compile policy snapshot: %w", err)
 	}
@@ -406,18 +468,101 @@ func (g *Gateway) LogStore() *logging.Store {
 	return g.logStore
 }
 
+// SubscriptionManager 返回远程黑名单订阅管理器。
+func (g *Gateway) SubscriptionManager() *subscription.Manager {
+	return g.subMgr
+}
+
+// StartSubscriptions 启动远程黑名单订阅后台定时更新。
+func (g *Gateway) StartSubscriptions(ctx context.Context) {
+	if g.subMgr != nil {
+		g.subMgr.Start(ctx)
+	}
+}
+
+// RebuildPolicyFromSubscriptions 在订阅规则更新后原子重建不可变策略快照（不修改 gateway.yaml，无临时放行窗口）。
+func (g *Gateway) RebuildPolicyFromSubscriptions() error {
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+
+	cur := g.state.Load()
+	if cur == nil || cur.Config == nil {
+		return errors.New("gateway runtime state is not initialized")
+	}
+	pCfg := cur.Config.ToPolicyConfig(g.selfIPs)
+	if g.subMgr != nil {
+		subRules := g.subMgr.EffectiveRules()
+		if len(subRules) > 0 {
+			combined := make([]policy.BlacklistRule, 0, len(pCfg.Blacklist)+len(subRules))
+			combined = append(combined, pCfg.Blacklist...)
+			combined = append(combined, subRules...)
+			pCfg.Blacklist = combined
+		}
+	}
+	nextSnap, err := g.policyEngine.CompileNextSnapshot(pCfg)
+	if err != nil {
+		return err
+	}
+	nextState := *cur
+	nextState.Version = nextSnap.Version()
+	nextState.LoadedAt = time.Now().UTC()
+	nextState.Policy = nextSnap
+
+	g.state.Store(&nextState)
+	g.policyEngine.StoreSnapshot(nextSnap)
+	g.prunePendingForSnapshot(nextSnap)
+	return nil
+}
+
+func (g *Gateway) prunePendingForSnapshot(snap *policy.Snapshot) {
+	if g.logStore == nil || snap == nil {
+		return
+	}
+	g.logStore.PrunePending(func(domain string) bool {
+		if hits := snap.CheckBlacklist(domain); len(hits) > 0 {
+			return true
+		}
+		if cur := g.state.Load(); cur != nil && cur.Config != nil {
+			if cur.Config.LocalConnectivityCheck.NintendoSwitch.Enabled && IsNintendoCheckDomain(domain) {
+				return true
+			}
+			for _, d := range cur.Config.Domains {
+				if !d.Enabled {
+					continue
+				}
+				if d.MatchType == policy.MatchExact && strings.EqualFold(strings.TrimSpace(d.Pattern), domain) {
+					return true
+				}
+				if d.MatchType == policy.MatchWildcard && strings.HasPrefix(strings.ToLower(d.Pattern), "*.") {
+					base := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(d.Pattern)), "*.")
+					if strings.HasSuffix(domain, "."+base) || (d.IncludeApex && domain == base) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	})
+}
+
 // StatsSnapshot 返回实时运行统计与活动连接快照。
 func (g *Gateway) StatsSnapshot() StatsSnapshot {
 	st := g.state.Load()
 	var ver uint64
-	var domains, clients int
+	var domains, blacklistRules, clients int
 	if st != nil && st.Policy != nil {
 		ps := st.Policy.Stats()
 		ver = ps.Version
 		domains = ps.EnabledExactCount + ps.EnabledWildcardCount
+		blacklistRules = ps.EnabledBlacklistExactCount + ps.EnabledBlacklistWildcardCount
 		clients = ps.EnabledClientCount
 	}
-	return g.stats.Snapshot(ver, domains, clients)
+	snap := g.stats.Snapshot(ver, domains, clients)
+	snap.EnabledBlacklistRules = blacklistRules
+	if g.logStore != nil {
+		snap.PendingDomainCount = g.logStore.PendingCount()
+	}
+	return snap
 }
 
 // Close 释放日志句柄并关闭当前 HTTP 连接池中的空闲连接。
@@ -483,6 +628,11 @@ func (g *Gateway) applyConfigLocked(newCfg *Config, persist bool) error {
 		}
 	}
 
+	// 先同步订阅源配置（保留已缓存规则，移除已删除订阅缓存），再编译含最新订阅规则的单一原子快照
+	if g.subMgr != nil {
+		g.subMgr.SyncSources(cp.Subscriptions)
+	}
+
 	nextState, err := g.compileRuntimeState(cp, g.proxyCfg)
 	if err != nil {
 		g.stats.RecordReload(err)
@@ -511,6 +661,7 @@ func (g *Gateway) applyConfigLocked(newCfg *Config, persist bool) error {
 	// 切换完成后主动回收上一版本 HTTP Transport 的空闲连接，避免残留旧连接占用资源。
 	prevState := g.state.Swap(nextState)
 	g.policyEngine.StoreSnapshot(nextState.Policy)
+	g.prunePendingForSnapshot(nextState.Policy)
 	zerolog.SetGlobalLevel(nextState.LogLevel)
 	if prevState != nil && prevState.HTTPTransport != nil {
 		prevState.HTTPTransport.CloseIdleConnections()
@@ -556,6 +707,29 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 	}
 
 	cfg := st.Config
+
+	// 第一层：客户端身份校验（未授权客户端一律拒绝，不能使用本地网络检测）
+	cliDec := st.Policy.EvaluateClient(clientIP)
+	if !cliDec.Allowed {
+		g.stats.RecordDNS(false)
+		g.logStore.Record(logging.AccessEntry{
+			Protocol:  "dns",
+			ClientIP:  clientIPStr,
+			Domain:    strings.TrimSuffix(strings.ToLower(q.Name), "."),
+			QueryType: qTypeStr,
+			Action:    policy.ActionDeny,
+			Reason:    cliDec.Reason,
+			Detail:    dns.RcodeToString[dns.RcodeRefused],
+		})
+		return nil, dns.RcodeRefused
+	}
+
+	// 第二层：已启用的内置本地网络检测规则（即使命中远程黑名单，也仅返回本地响应，零外部连接）
+	if ans, rc, handled := g.handleLocalDNSProbe(st, srcAddr, clientIPStr, q, qTypeStr); handled {
+		return ans, rc
+	}
+
+	// 第三~五层：黑名单 > 白名单 > 默认拒绝（待授权）
 	dec := st.Policy.Evaluate(clientIP, q.Name)
 	domainForLog := dec.NormalizedDomain
 	if domainForLog == "" {
@@ -564,6 +738,9 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 
 	if !dec.Allowed {
 		g.stats.RecordDNS(false)
+		if dec.Reason == policy.ReasonBlacklisted {
+			g.stats.RecordBlacklistBlock()
+		}
 		rcode := rejectRcodeFromConfig(cfg.DNS.RejectRcode)
 		if dec.Reason == policy.ReasonClientNotAllowed ||
 			dec.Reason == policy.ReasonClientEmptyWhitelist ||
@@ -578,6 +755,7 @@ func (g *Gateway) HandleDNS(srcAddr net.Addr, q dns.Question) ([]dns.RR, int) {
 			Action:    policy.ActionDeny,
 			Reason:    dec.Reason,
 			Detail:    dns.RcodeToString[rcode],
+			Sources:   dec.BlacklistSources,
 		})
 		return nil, rcode
 	}
@@ -720,12 +898,16 @@ func (g *Gateway) BeginHTTPRequest(ctx context.Context, srcAddr net.Addr, hostHe
 	dec := st.Policy.Evaluate(clientIP, hostOnly)
 	if !dec.Allowed {
 		g.stats.RecordHTTP(OutcomePolicyDenied)
+		if dec.Reason == policy.ReasonBlacklisted {
+			g.stats.RecordBlacklistBlock()
+		}
 		g.logStore.Record(logging.AccessEntry{
 			Protocol: "http",
 			ClientIP: clientIPStr,
 			Domain:   hostOnly,
 			Action:   policy.ActionDeny,
 			Reason:   dec.Reason,
+			Sources:  dec.BlacklistSources,
 		})
 		return ctx, false, "", string(dec.Reason)
 	}
@@ -915,15 +1097,35 @@ func (g *Gateway) BeginHTTPSConnection(srcAddr net.Addr, sni string) (context.Co
 		return context.Background(), false, "", string(policy.ReasonPolicyUninitialized)
 	}
 
+	// 启用了 Nintendo 本地网络检测时，针对这三个检测域名的 HTTPS 连接必须明确拒绝，绝不回退至公网代理
+	if st.Config != nil && st.Config.LocalConnectivityCheck.NintendoSwitch.Enabled {
+		if normSNI, err := policy.NormalizeDomain(sni); err == nil && IsNintendoCheckDomain(normSNI) {
+			g.stats.RecordHTTPS(OutcomePolicyDenied)
+			g.logStore.Record(logging.AccessEntry{
+				Protocol: "https",
+				ClientIP: clientIPStr,
+				Domain:   normSNI,
+				Action:   policy.ActionDeny,
+				Reason:   policy.ReasonLocalProbeRejected,
+				Detail:   "本地网络检测仅允许 HTTP GET /，拒绝 HTTPS 代理",
+			})
+			return context.Background(), false, "", string(policy.ReasonLocalProbeRejected)
+		}
+	}
+
 	dec := st.Policy.Evaluate(clientIP, sni)
 	if !dec.Allowed {
 		g.stats.RecordHTTPS(OutcomePolicyDenied)
+		if dec.Reason == policy.ReasonBlacklisted {
+			g.stats.RecordBlacklistBlock()
+		}
 		g.logStore.Record(logging.AccessEntry{
 			Protocol: "https",
 			ClientIP: clientIPStr,
 			Domain:   strings.TrimSpace(sni),
 			Action:   policy.ActionDeny,
 			Reason:   dec.Reason,
+			Sources:  dec.BlacklistSources,
 		})
 		return context.Background(), false, "", string(dec.Reason)
 	}

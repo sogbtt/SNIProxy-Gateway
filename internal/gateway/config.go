@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mosajjal/sniproxy/v2/internal/policy"
+	"github.com/mosajjal/sniproxy/v2/internal/subscription"
 	"github.com/rs/zerolog"
 	"gopkg.in/yaml.v3"
 )
@@ -57,14 +58,19 @@ const (
 )
 
 // Config 定义 SNIProxy-Gateway 严格隔离网关的统一持久化配置。
+// 新增字段（blacklist / subscriptions / local_connectivity_check）均为可选且提供合理默认值，
+// 100% 兼容旧版本 gateway.yaml 配置文件。
 type Config struct {
-	Mode       string              `yaml:"mode" json:"mode"`
-	Network    NetworkConfig       `yaml:"network" json:"network"`
-	DNS        DNSConfig           `yaml:"dns" json:"dns"`
-	Logging    LoggingConfig       `yaml:"logging" json:"logging"`
-	Management ManagementConfig    `yaml:"management,omitempty" json:"management,omitempty"`
-	Clients    []policy.ClientRule `yaml:"clients" json:"clients"`
-	Domains    []policy.DomainRule `yaml:"domains" json:"domains"`
+	Mode                   string                      `yaml:"mode" json:"mode"`
+	Network                NetworkConfig               `yaml:"network" json:"network"`
+	DNS                    DNSConfig                   `yaml:"dns" json:"dns"`
+	Logging                LoggingConfig               `yaml:"logging" json:"logging"`
+	Management             ManagementConfig            `yaml:"management,omitempty" json:"management,omitempty"`
+	LocalConnectivityCheck LocalConnectivityConfig     `yaml:"local_connectivity_check,omitempty" json:"local_connectivity_check,omitempty"`
+	Clients                []policy.ClientRule         `yaml:"clients" json:"clients"`
+	Domains                []policy.DomainRule         `yaml:"domains" json:"domains"`
+	Blacklist              []policy.BlacklistRule      `yaml:"blacklist,omitempty" json:"blacklist,omitempty"`
+	Subscriptions          []subscription.SourceConfig `yaml:"subscriptions,omitempty" json:"subscriptions,omitempty"`
 }
 
 // ManagementConfig 定义内置中文 Web 管理后台的独立监听、认证与受信任来源控制。
@@ -341,6 +347,27 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	// 校验订阅配置基本合法性
+	seenSubIDs := make(map[string]struct{}, len(c.Subscriptions))
+	for i, s := range c.Subscriptions {
+		if strings.TrimSpace(s.ID) == "" {
+			return fmt.Errorf("subscriptions[%d].id is required", i)
+		}
+		if _, dup := seenSubIDs[s.ID]; dup {
+			return fmt.Errorf("duplicate subscription id %q", s.ID)
+		}
+		seenSubIDs[s.ID] = struct{}{}
+		if strings.TrimSpace(s.Name) == "" {
+			return fmt.Errorf("subscriptions[%d].name is required", i)
+		}
+		if strings.TrimSpace(s.URL) == "" {
+			return fmt.Errorf("subscriptions[%d].url is required", i)
+		}
+		if _, err := subscription.ParseIntervalDuration(s.UpdateInterval); err != nil {
+			return fmt.Errorf("subscriptions[%d]: %w", i, err)
+		}
+	}
+
 	// 校验所有策略规则语法（空白名单本身合法，将在运行期按 Fail-Closed 拒绝全部请求）。
 	if _, err := policy.CompileSnapshot(c.ToPolicyConfig(nil), 0); err != nil {
 		return fmt.Errorf("invalid policy rules: %w", err)
@@ -353,6 +380,7 @@ func (c *Config) Validate() error {
 func (c *Config) ToPolicyConfig(selfIPs []netip.Addr) policy.Config {
 	return policy.Config{
 		Domains:     c.Domains,
+		Blacklist:   c.Blacklist,
 		Clients:     c.Clients,
 		GatewayIPv4: c.Network.GatewayIPv4,
 		GatewayIPv6: c.Network.GatewayIPv6,
@@ -464,6 +492,9 @@ func CopyHotReloadableFields(dst, src *Config) {
 		return
 	}
 	dst.Domains = append([]policy.DomainRule(nil), src.Domains...)
+	dst.Blacklist = append([]policy.BlacklistRule(nil), src.Blacklist...)
+	dst.Subscriptions = append([]subscription.SourceConfig(nil), src.Subscriptions...)
+	dst.LocalConnectivityCheck = src.LocalConnectivityCheck
 	dst.Clients = append([]policy.ClientRule(nil), src.Clients...)
 	dst.Network.GatewayIPv4 = src.Network.GatewayIPv4
 	dst.Network.GatewayIPv6 = src.Network.GatewayIPv6
@@ -490,6 +521,8 @@ func (c *Config) Clone() *Config {
 	cp.Management.AllowedCIDRs = append([]string(nil), c.Management.AllowedCIDRs...)
 	cp.Clients = append([]policy.ClientRule(nil), c.Clients...)
 	cp.Domains = append([]policy.DomainRule(nil), c.Domains...)
+	cp.Blacklist = append([]policy.BlacklistRule(nil), c.Blacklist...)
+	cp.Subscriptions = append([]subscription.SourceConfig(nil), c.Subscriptions...)
 	if c.DNS.SuppressQUICDNS != nil {
 		v := *c.DNS.SuppressQUICDNS
 		cp.DNS.SuppressQUICDNS = &v
