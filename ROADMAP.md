@@ -14,23 +14,23 @@
 
 ---
 
-## 第二阶段：核心安全功能与 Docker 网络方案设计（当前阶段）
+## 第二阶段：核心安全功能与 Docker 网络方案设计（已完成，待 PM 验收）
 
 ### P0（核心安全与隔离）
-- [ ] 建立工程交接文档（`AGENTS.md`、`ROADMAP.md`）与仓库局部 Git 规范
-- [ ] 统一白名单策略引擎（`internal/policy`）：精确匹配、严格标签边界通配符、客户端 IP/CIDR 白名单、原子快照热更新
-- [ ] 目标地址安全防护：禁止访问本机、私网、Link-Local、CGNAT、ULA 及网关自身 IP（含 IPv4-mapped IPv6 `Unmap` 处理）
-- [ ] 严格模式显式启动入口与 Fail-Closed 保护（配置缺失拒启、空白名单全拒绝、配置错误不扩大权限、禁止自动探测公网 IP）
-- [ ] 上游核心低侵入 `GatewayHooks` 接入（DNS 本地拒答 `NXDOMAIN`/`REFUSED` 与零外泄、HTTP/HTTPS 二次校验与安全上游拨号）
+- [x] 建立工程交接文档（`AGENTS.md`、`ROADMAP.md`）与仓库局部 Git 规范
+- [x] 统一白名单策略引擎（`internal/policy`）：精确匹配、严格标签边界通配符、客户端 IP/CIDR 白名单、原子快照热更新
+- [x] 目标地址安全防护：禁止访问本机、私网、Link-Local、CGNAT、ULA 及网关自身 IP（含 IPv4-mapped IPv6 `Unmap` 处理）
+- [x] 严格模式显式启动入口与 Fail-Closed 保护（配置缺失拒启、空白名单全拒绝、配置错误不扩大权限、禁止自动探测公网 IP）
+- [x] 上游核心低侵入 `GatewayHooks` 接入（DNS 本地拒答 `NXDOMAIN`/`REFUSED` 与零外泄、HTTP/HTTPS 二次校验与安全上游拨号）
 
 ### P1（可观测性、协议控制与部署前置设计）
-- [ ] 基础结构化访问日志与标准化拒绝原因（`internal/logging`，带容量上限防爆盘）
-- [ ] 实时活动连接数与 DNS/HTTP/HTTPS 放行/拦截统计
-- [ ] IPv4/IPv6 行为控制与 QUIC DNS (`HTTPS`/`SVCB`) 抑制策略
-- [ ] 独立上游 DNS 配置与热切换
-- [ ] 最小可运行配置示例（`configs/gateway.example.yaml`）
-- [ ] 全场景本地可控自动化测试套件（覆盖 P0/P1 全部验收用例）
-- [ ] 提前完成 OpenWrt + MOMO 环境 Docker Macvlan + Bridge 双网卡可行性设计、Compose 配置与验证脚本（真机验证标明待执行）
+- [x] 基础结构化访问日志与标准化拒绝原因（`internal/logging`，带容量上限防爆盘）
+- [x] 实时活动连接数与 DNS/HTTP/HTTPS 放行/拦截统计
+- [x] IPv4/IPv6 行为控制与 QUIC DNS (`HTTPS`/`SVCB`) 抑制策略
+- [x] 独立上游 DNS 配置与热切换
+- [x] 最小可运行配置示例（`configs/gateway.example.yaml`）
+- [x] 全场景本地可控自动化测试套件（覆盖 14 项验收用例及 `-race` 竞态检测）
+- [x] 提前完成 OpenWrt + MOMO 环境 Docker Macvlan + Bridge 双网卡可行性设计、Compose 配置与验证脚本（真机实测标明待真机验证）
 
 ---
 
