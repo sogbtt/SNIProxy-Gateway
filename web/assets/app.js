@@ -235,10 +235,15 @@
     });
 
     if (tab === "overview") loadOverview();
+    if (tab === "pending" && window.GWv1) window.GWv1.loadPending();
     if (tab === "domains") loadDomains();
+    if (tab === "blacklist" && window.GWv1) window.GWv1.loadBlacklistTab();
     if (tab === "logs") loadLogs();
     if (tab === "clients") loadClients();
-    if (tab === "settings") loadSettings();
+    if (tab === "settings") {
+      loadSettings();
+      if (window.GWv1) window.GWv1.loadConnectivity();
+    }
   }
 
   document.querySelectorAll(".nav-item, .tab-item").forEach((el) => {
@@ -247,11 +252,17 @@
 
   document.querySelectorAll("[data-jump]").forEach((el) => {
     el.addEventListener("click", () => {
-      if (el.dataset.jump === "logs-denied") {
+      const target = el.dataset.jump;
+      if (target === "logs-denied") {
+        $("log-filter-category").value = "all";
         $("log-only-denied").checked = true;
         switchTab("logs");
+      } else if (target === "logs-local") {
+        $("log-filter-category").value = "local";
+        $("log-only-denied").checked = false;
+        switchTab("logs");
       } else {
-        switchTab(el.dataset.jump);
+        switchTab(target);
       }
     });
   });
@@ -317,6 +328,28 @@
       $("ov-upstream-fail").textContent = String(sum.upstream_failed || 0);
       $("ov-upstream-fail-sub").textContent = `HTTP ${st.http_upstream_failed || 0} · HTTPS ${st.https_upstream_failed || 0}`;
 
+      const pendCnt = Number(sum.pending_count ?? st.pending_domain_count ?? 0);
+      $("ov-pending-count").textContent = String(pendCnt);
+      $("ov-blacklist-blocked").textContent = String(sum.blacklist_blocked ?? st.blacklist_blocked ?? 0);
+      $("ov-blacklist-sub").textContent = `本地与订阅生效规则 ${st.enabled_blacklist_rules || 0} 条`;
+      $("ov-local-responses").textContent = String(sum.local_responses ?? st.local_responses ?? 0);
+
+      const navBadge = $("nav-pending-badge");
+      if (navBadge) {
+        navBadge.textContent = String(pendCnt);
+        navBadge.classList.toggle("hidden", pendCnt <= 0);
+      }
+      const corruptBanner = $("corrupt-sub-banner");
+      const corruptList = data.corrupt_subscriptions || [];
+      if (corruptBanner) {
+        if (corruptList.length > 0) {
+          $("corrupt-sub-names").textContent = corruptList.join("、");
+          corruptBanner.classList.remove("hidden");
+        } else {
+          corruptBanner.classList.add("hidden");
+        }
+      }
+
       renderOverviewLogs("ov-recent-all", data.recent_logs || [], false);
       renderOverviewLogs("ov-recent-denied", data.recent_denied || [], true);
     } catch (err) {
@@ -343,9 +376,11 @@
           <td class="col-actions">${actionBtn}</td>
         </tr>`;
       }
-      const badge = r.action === "allow"
-        ? `<span class="badge badge-allow">放行</span>`
-        : `<span class="badge badge-deny">拦截</span>`;
+      const badge = r.action === "local"
+        ? `<span class="badge badge-blue">本地响应</span>`
+        : (r.action === "allow"
+          ? `<span class="badge badge-allow">放行</span>`
+          : `<span class="badge badge-deny">拦截</span>`);
       return `<tr>
         <td class="mono">${esc(formatTime(r.timestamp))}</td>
         <td class="mono">${esc(r.client_ip || "—")}</td>
@@ -389,8 +424,14 @@
         const mtBadge = d.match_type === "wildcard"
           ? `<span class="badge badge-blue">通配符</span>`
           : `<span class="badge badge-gray">精确匹配</span>`;
+        let conflictHTML = "";
+        if (d.overridden_by_blacklist) {
+          const srcs = (d.blacklist_rules || []).map((s) => `${s.pattern}（${s.source_name || s.source_id}）`).join("、");
+          const label = d.full_override ? "被黑名单覆盖" : "部分子域被黑名单覆盖";
+          conflictHTML = `<div class="conflict-tag" title="${esc(srcs)}"><span class="badge badge-orange">${label}</span> ${esc(srcs)}</div>`;
+        }
         return `<tr>
-          <td class="mono"><strong>${esc(d.pattern)}</strong></td>
+          <td class="mono"><strong>${esc(d.pattern)}</strong>${conflictHTML}</td>
           <td>${mtBadge}</td>
           <td>${d.group ? `<span class="badge badge-gray">${esc(d.group)}</span>` : `<span class="text-muted">—</span>`}</td>
           <td class="text-muted">${esc(d.note || "—")}</td>
@@ -578,12 +619,16 @@
   async function loadLogs(silent = false) {
     try {
       const params = new URLSearchParams();
+      const cat = $("log-filter-category") ? $("log-filter-category").value : "all";
+      const hideBlk = $("log-hide-blacklist") ? $("log-hide-blacklist").checked : true;
       const clientIP = $("log-filter-client").value.trim();
       const domain = $("log-filter-domain").value.trim();
       const proto = $("log-filter-proto").value;
       const onlyDenied = $("log-only-denied").checked;
       const aggregate = $("log-aggregate").checked;
 
+      if (cat && cat !== "all") params.set("category", cat);
+      params.set("hide_blacklist", hideBlk ? "true" : "false");
       if (clientIP) params.set("client_ip", clientIP);
       if (domain) params.set("domain", domain);
       if (proto) params.set("protocol", proto);
@@ -615,24 +660,28 @@
           return;
         }
         tbody.innerHTML = items.map((r) => {
-          const opBtn = r.can_quick_whitelist
-            ? `<button class="btn btn-primary btn-xs js-quick-wl" data-domain="${esc(r.domain)}">一键加白</button>`
-            : (r.already_whitelisted ? `<span class="badge badge-allow">已在白名单</span>` : `<span class="text-muted">—</span>`);
+          const opBtn = r.is_blacklisted
+            ? `<span class="badge badge-deny">黑名单禁止加白</span>`
+            : (r.can_quick_whitelist
+              ? `<button class="btn btn-primary btn-xs js-quick-wl" data-domain="${esc(r.domain)}">一键加白</button>`
+              : (r.already_whitelisted ? `<span class="badge badge-allow">已在白名单</span>` : `<span class="text-muted">—</span>`));
           return `<tr>
             <td class="mono" title="${esc(r.domain)}"><strong>${esc(r.domain)}</strong></td>
             <td><strong>${r.total_count}</strong> <span class="text-muted">(</span><span class="text-green">${r.allowed_count}</span> / <span class="text-red">${r.denied_count}</span><span class="text-muted">)</span></td>
             <td>${(r.protocols || []).map((p) => `<span class="badge badge-gray">${esc(p.toUpperCase())}</span>`).join(" ")}</td>
             <td class="mono">${esc(r.last_client_ip || "—")}</td>
             <td class="mono">${esc(formatTime(r.last_seen))}</td>
-            <td><span class="badge ${r.last_action === "allow" ? "badge-allow" : "badge-deny"}">${esc(r.last_reason_text || r.last_reason)}</span></td>
+            <td><span class="badge ${r.last_action === "local" ? "badge-blue" : (r.last_action === "allow" ? "badge-allow" : "badge-deny")}">${esc(r.last_reason_text || r.last_reason)}</span></td>
             <td class="col-actions">${opBtn}</td>
           </tr>`;
         }).join("");
 
         mobileList.innerHTML = items.map((r) => {
-          const opBtn = r.can_quick_whitelist
-            ? `<button class="btn btn-primary btn-xs js-quick-wl" data-domain="${esc(r.domain)}">一键加白</button>`
-            : (r.already_whitelisted ? `<span class="badge badge-allow">已在白名单</span>` : ``);
+          const opBtn = r.is_blacklisted
+            ? `<span class="badge badge-deny">黑名单禁止加白</span>`
+            : (r.can_quick_whitelist
+              ? `<button class="btn btn-primary btn-xs js-quick-wl" data-domain="${esc(r.domain)}">一键加白</button>`
+              : (r.already_whitelisted ? `<span class="badge badge-allow">已在白名单</span>` : ``));
           const protos = (r.protocols || []).map((p) => `<span class="badge badge-gray">${esc(p.toUpperCase())}</span>`).join(" ");
           return `<div class="log-mcard">
             <div class="log-mcard-top">
@@ -670,13 +719,17 @@
           return;
         }
         tbody.innerHTML = items.map((r) => {
-          const actionBadge = r.action === "allow"
-            ? `<span class="badge badge-allow">放行</span>`
-            : `<span class="badge badge-deny">拦截</span>`;
+          const actionBadge = r.action === "local"
+            ? `<span class="badge badge-blue">本地响应</span>`
+            : (r.action === "allow"
+              ? `<span class="badge badge-allow">放行</span>`
+              : `<span class="badge badge-deny">拦截</span>`);
           const protoLabel = r.query_type ? `${(r.protocol || "").toUpperCase()} ${r.query_type}` : (r.protocol || "").toUpperCase();
-          const opBtn = r.can_quick_whitelist
-            ? `<button class="btn btn-primary btn-xs js-quick-wl" data-domain="${esc(r.domain)}">一键加白</button>`
-            : (r.already_whitelisted ? `<span class="badge badge-gray">已加白</span>` : `<span class="text-muted">—</span>`);
+          const opBtn = r.is_blacklisted
+            ? `<span class="badge badge-deny" title="黑名单命中禁止直接加白">黑名单禁止加白</span>`
+            : (r.can_quick_whitelist
+              ? `<button class="btn btn-primary btn-xs js-quick-wl" data-domain="${esc(r.domain)}">一键加白</button>`
+              : (r.already_whitelisted ? `<span class="badge badge-gray">已加白</span>` : `<span class="text-muted">—</span>`));
           return `<tr>
             <td class="mono">${esc(formatTime(r.timestamp))}</td>
             <td class="mono">${esc(r.client_ip || "—")}</td>
@@ -689,15 +742,20 @@
         }).join("");
 
         mobileList.innerHTML = items.map((r) => {
-          const actionBadge = r.action === "allow"
-            ? `<span class="badge badge-allow">放行</span>`
-            : `<span class="badge badge-deny">拦截</span>`;
+          const actionBadge = r.action === "local"
+            ? `<span class="badge badge-blue">本地响应</span>`
+            : (r.action === "allow"
+              ? `<span class="badge badge-allow">放行</span>`
+              : `<span class="badge badge-deny">拦截</span>`);
+          const reasonCls = r.action === "local" ? "badge-blue" : (r.action === "allow" ? "badge-allow" : "badge-deny");
           const protoLabel = r.query_type ? `${(r.protocol || "").toUpperCase()} ${r.query_type}` : (r.protocol || "").toUpperCase();
-          const opBtn = r.can_quick_whitelist
-            ? `<button class="btn btn-primary btn-xs js-quick-wl" data-domain="${esc(r.domain)}">一键加白</button>`
-            : (r.already_whitelisted ? `<span class="badge badge-gray">已加白</span>` : ``);
+          const opBtn = r.is_blacklisted
+            ? `<span class="badge badge-deny">黑名单禁止加白</span>`
+            : (r.can_quick_whitelist
+              ? `<button class="btn btn-primary btn-xs js-quick-wl" data-domain="${esc(r.domain)}">一键加白</button>`
+              : (r.already_whitelisted ? `<span class="badge badge-gray">已加白</span>` : ``));
           const footer = opBtn
-            ? `<div class="log-mcard-foot"><span class="log-mcard-stat">${r.can_quick_whitelist ? "支持精确匹配一键放行" : "已在域名白名单"}</span>${opBtn}</div>`
+            ? `<div class="log-mcard-foot"><span class="log-mcard-stat">${r.is_blacklisted ? "请先解除黑名单后再授权" : (r.can_quick_whitelist ? "支持精确匹配一键放行" : "已在域名白名单")}</span>${opBtn}</div>`
             : "";
           return `<div class="log-mcard">
             <div class="log-mcard-top">
@@ -705,7 +763,7 @@
               ${actionBadge}
             </div>
             <div class="log-mcard-reason">
-              <span class="badge ${r.action === "allow" ? "badge-allow" : "badge-deny"}">${esc(r.reason_text || r.reason)}</span>
+              <span class="badge ${reasonCls}">${esc(r.reason_text || r.reason)}</span>
               <span class="badge badge-gray">${esc(protoLabel)}</span>
             </div>
             <div class="log-mcard-meta">
@@ -785,7 +843,10 @@
     ]);
   });
   ["log-filter-client", "log-filter-domain"].forEach((id) => $(id).addEventListener("input", () => loadLogs()));
-  ["log-filter-proto", "log-only-denied", "log-aggregate"].forEach((id) => $(id).addEventListener("change", () => loadLogs()));
+  ["log-filter-category", "log-hide-blacklist", "log-filter-proto", "log-only-denied", "log-aggregate"].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("change", () => loadLogs());
+  });
 
   // --- 4. 客户端管理 ---
   async function loadClients() {
@@ -1119,5 +1180,6 @@
     }
   });
 
+  window.GWCore = { $, esc, api, showToast, openModal, closeModal, formatTime, formatDateTime, loadOverview };
   bootstrap();
 })();
