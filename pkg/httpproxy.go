@@ -174,6 +174,9 @@ func handle80(c *Config, l zerolog.Logger, transport *http.Transport) http.Handl
 
 		reqCtx := r.Context()
 		if strict {
+			if c.GatewayHooks.HandleLocalHTTP(w, r, srcAddr) {
+				return
+			}
 			var allowed bool
 			var reason string
 			reqCtx, allowed, _, reason = c.GatewayHooks.BeginHTTPRequest(r.Context(), srcAddr, r.Host)

@@ -123,8 +123,9 @@ func runStrictGateway(cfgPath string, prof string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// 注册平台相关的热重载信号（Unix: SIGHUP）
+	// 注册平台相关的热重载信号（Unix: SIGHUP）与远程黑名单订阅定时更新
 	startReloadSignalWatcher(ctx, gw, logger)
+	gw.StartSubscriptions(ctx)
 
 	// 按配置启动独立端口的中文 Web 管理后台（仅受信任管理设备可访问，独立于代理客户端授权）
 	if gwCfg.Management.Enabled {

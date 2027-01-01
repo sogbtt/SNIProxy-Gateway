@@ -104,3 +104,25 @@ domains:
     enabled: true
     group: "GitHub"
     note: "GitHub 静态资源"
+
+# 可选（v1.0.0 新增）：本地黑名单规则（优先级高于白名单，命中后强制拦截且禁止一键加白）
+blacklist: []
+  # - id: "example-telemetry"
+  #   pattern: "telemetry.example.net"
+  #   match_type: "exact"
+  #   enabled: true
+  #   note: "遥测示例"
+
+# 可选（v1.0.0 新增）：远程纯文本黑名单订阅（默认每 24h 更新，本地缓存持久化）
+subscriptions: []
+  # - id: "community-demo"
+  #   name: "社区示例订阅"
+  #   url: "https://raw.githubusercontent.com/sogbtt/SNIProxy-Gateway/main/configs/blacklist.example.txt"
+  #   enabled: false
+  #   update_interval: "24h"
+  #   use_socks5: false
+
+# 可选（v1.0.0 新增）：内置本地网络检测（默认关闭；开启后仅本地响应三个精确域名，不访问外网）
+local_connectivity_check:
+  nintendo_switch:
+    enabled: false

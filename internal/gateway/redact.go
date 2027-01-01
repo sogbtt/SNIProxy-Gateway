@@ -83,6 +83,9 @@ func RedactConfig(cfg *Config) *Config {
 	cp := cfg.Clone()
 	cp.Network.UpstreamSOCKS5 = RedactURL(cp.Network.UpstreamSOCKS5)
 	cp.Network.UpstreamDNS = RedactURL(cp.Network.UpstreamDNS)
+	for i := range cp.Subscriptions {
+		cp.Subscriptions[i].URL = RedactURL(cp.Subscriptions[i].URL)
+	}
 	return cp
 }
 
@@ -109,6 +112,22 @@ func RestoreRedactedSecrets(incoming, existing *Config) error {
 		return err
 	} else {
 		incoming.Network.UpstreamDNS = restored
+	}
+
+	if existing != nil && len(incoming.Subscriptions) > 0 {
+		exByID := make(map[string]string, len(existing.Subscriptions))
+		for _, s := range existing.Subscriptions {
+			exByID[s.ID] = s.URL
+		}
+		for i := range incoming.Subscriptions {
+			if exURL, ok := exByID[incoming.Subscriptions[i].ID]; ok {
+				restored, err := restoreURLSecrets("subscriptions["+incoming.Subscriptions[i].ID+"].url", incoming.Subscriptions[i].URL, exURL)
+				if err != nil {
+					return err
+				}
+				incoming.Subscriptions[i].URL = restored
+			}
+		}
 	}
 	return nil
 }

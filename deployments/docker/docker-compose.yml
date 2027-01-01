@@ -14,7 +14,7 @@
 
 services:
   sniproxy-gateway:
-    image: ${GATEWAY_IMAGE:-ghcr.io/sogbtt/sniproxy-gateway:0.1.0-beta.2}
+    image: ${GATEWAY_IMAGE:-ghcr.io/sogbtt/sniproxy-gateway:v1.0.0}
     container_name: sniproxy-gateway
     restart: unless-stopped
     # 严格白名单模式（Fail-Closed）：配置缺失或错误时直接退出，绝不回退为开放代理

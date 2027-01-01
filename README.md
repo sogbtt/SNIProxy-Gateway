@@ -30,7 +30,11 @@
 
 | 功能 | 说明 |
 |---|---|
-| **DNS 域名白名单** | 白名单内的域名解析为网关局域网 IP；非白名单域名直接本地拒绝，不向上游发送查询 |
+| **域名分级管控** | 优先级 **黑名单 > 白名单 > 默认拒绝**，命中黑名单强制拦截且禁止直接加白，支持冲突覆盖提示 |
+| **域名黑名单与远程订阅** | 本地规则支持批量增删/导入导出/命中统计；远程订阅支持开放纯文本 `https://` 格式、定时更新、缓存兜底与缩水保护 |
+| **待授权域名** | 自动集中展示已授权设备请求的未知域名，一键精确加白或拉黑，处理后立即移出且不被历史日志复活 |
+| **日志降噪与分类筛选** | 默认隐藏重复黑名单记录（有界聚合不挤占磁盘），支持按全部/已放行/待授权/黑名单/客户端拒绝/本地响应筛选 |
+| **本地网络检测（可选）** | 默认关闭；开启后可为 Nintendo Switch / Switch 2 三个精确检测域名提供本地 DNS 重定向与固定 `200 ok` 响应 |
 | **HTTPS SNI 透明透传** | 读取 TLS 握手的域名并代为连接真实服务器，保持原始加密 |
 | **无需客户端安装根证书** | 不解密 HTTPS 流量，游戏机、IoT 等无法装证书的设备也能直接用 |
 | **HTTP 代理** | 按 HTTP `Host` 请求头执行同样的白名单校验并转发 |
@@ -53,30 +57,40 @@
 
 以下均为真实运行截图（使用演示/脱敏数据）：
 
-### 运行概览与域名白名单
+### 运行概览与待授权域名
 
-| 运行概览 | 域名白名单 |
+| 运行概览（含待授权 / 黑名单 / 本地响应） | 待授权域名 |
 | :---: | :---: |
-| ![运行概览](docs/screenshots/01-overview-desktop.png) | ![域名白名单](docs/screenshots/02-domains-desktop.png) |
+| ![运行概览](docs/screenshots/v1-01-overview-desktop.png) | ![待授权域名](docs/screenshots/v1-02-pending-desktop.png) |
 
-### 访问日志与客户端管理
+### 域名白名单（冲突标记）与域名黑名单
 
-| 访问日志（仅看拦截 + 同域名合并） | 客户端管理 |
+| 域名白名单（被黑名单覆盖提示） | 域名黑名单 · 本地规则与聚合统计 |
 | :---: | :---: |
-| ![访问日志](docs/screenshots/03-logs-desktop.png) | ![客户端管理](docs/screenshots/04-clients-desktop.png) |
+| ![域名白名单](docs/screenshots/v1-03-whitelist-conflict-desktop.png) | ![域名黑名单本地规则](docs/screenshots/v1-04-blacklist-local-desktop.png) |
 
-### 系统设置与手机端适配
+### 远程黑名单订阅与访问日志
 
-| 系统设置 | 手机端访问日志（卡片视图） |
+| 域名黑名单 · 远程订阅 | 访问日志（黑名单禁止加白） |
 | :---: | :---: |
-| ![系统设置](docs/screenshots/05-settings-desktop.png) | ![手机端访问日志](docs/screenshots/07-logs-mobile.png) |
+| ![远程订阅](docs/screenshots/v1-05-blacklist-subs-desktop.png) | ![访问日志黑名单](docs/screenshots/v1-07-logs-blacklist-desktop.png) |
+
+### 本地网络检测自检与手机端适配
+
+| 本地网络检测 · 内部一键自检 | 手机端待授权域名（卡片视图） |
+| :---: | :---: |
+| ![本地网络检测自检](docs/screenshots/v1-08-connectivity-selftest-desktop.png) | ![手机端待授权](docs/screenshots/v1-09-pending-mobile.png) |
 
 <details>
-<summary>展开更多截图（设置页下半部分与手机端概览）</summary>
+<summary>展开更多截图（访问日志本地响应蓝标 / 手机端黑名单 / 客户端管理 / 系统设置）</summary>
 
-| 系统设置（密码 / 备份恢复 / 版本信息） | 手机端运行概览 |
+| 访问日志（本地响应蓝色标签） | 手机端域名黑名单 |
 | :---: | :---: |
-| ![系统设置下半部分](docs/screenshots/05b-settings-desktop-bottom.png) | ![手机端运行概览](docs/screenshots/06-overview-mobile.png) |
+| ![访问日志本地响应](docs/screenshots/v1-06-logs-local-desktop.png) | ![手机端黑名单](docs/screenshots/v1-10-blacklist-mobile.png) |
+
+| 客户端管理 | 系统设置 |
+| :---: | :---: |
+| ![客户端管理](docs/screenshots/04-clients-desktop.png) | ![系统设置](docs/screenshots/05-settings-desktop.png) |
 
 </details>
 
@@ -208,11 +222,11 @@ docker compose pull
    ```sh
    cd /opt/sniproxy-gateway
    sha256sum -c SHA256SUMS.txt --ignore-missing
-   docker load -i sniproxy-gateway-v0.1.0-beta.2-linux-amd64.tar
+   docker load -i sniproxy-gateway-v1.0.0-linux-amd64.tar
    # ARM64 设备请替换为：
-   # docker load -i sniproxy-gateway-v0.1.0-beta.2-linux-arm64.tar
+   # docker load -i sniproxy-gateway-v1.0.0-linux-arm64.tar
    ```
-4. 将 `.env` 中的 `GATEWAY_IMAGE` 改为导入的镜像标签（如 `sniproxy-gateway:v0.1.0-beta.2`）。
+4. 将 `.env` 中的 `GATEWAY_IMAGE` 改为导入的镜像标签（如 `sniproxy-gateway:v1.0.0`）。
 
 </details>
 
@@ -222,7 +236,7 @@ docker compose pull
 
 ```ini
 # 如路由器地址、网段、网关 IP 或 LAN 接口不同，请修改对应项：
-GATEWAY_IMAGE=ghcr.io/sogbtt/sniproxy-gateway:0.1.0-beta.2
+GATEWAY_IMAGE=ghcr.io/sogbtt/sniproxy-gateway:v1.0.0
 GATEWAY_DATA_DIR=/opt/sniproxy-gateway
 OPENWRT_LAN_IFACE=br-lan
 LAN_SUBNET=192.168.1.0/24
@@ -335,6 +349,34 @@ GitHub 网页和下载涉及多个域名，通常需要这 4 条规则：
 4. 确认该域名确实是你需要放行的服务后，点击右侧蓝色「**一键加白**」按钮；
 5. 在弹窗中确认放行——**一键加白默认只添加精确匹配规则**，不会自动扩大成通配符，安全可控；
 6. 若发现放错了或不再需要，进入「**域名白名单**」关闭该条规则的开关（暂停）或点击「**删除**」（立即生效并断连后续请求）。
+
+### 3. 日常管理：待授权域名
+
+进入「**待授权域名**」页面，这里**只展示**已授权设备请求的未知域名（自动过滤掉黑名单、白名单、未授权设备和本地网络检测请求）：
+
+1. 看到新域名后，点击「**加入白名单**」（严格按精确匹配添加，不扩大为通配符）或「**加入黑名单**」（加入本地黑名单）；
+2. 处理后该域名会立刻从待授权列表移出，旧日志不会导致它重新出现；
+3. 如果某条域名已命中黑名单，系统会在**后端 API** 同样拒绝一键加白，必须先解除对应黑名单规则。
+
+### 4. 域名黑名单（本地规则 & 远程订阅）
+
+进入「**域名黑名单**」页面，包含两个标签页：
+
+- **本地规则**：支持新增、编辑、删除、单条启停、批量添加/导入、批量删除、导出文本、搜索，以及查看每条规则的命中次数和最近命中时间；下方汇总展示含远程订阅在内的**黑名单聚合拦截统计**。
+- **远程订阅**：支持填写 `https://` 纯文本规则地址（如 GitHub Raw），格式见 [docs/subscription-format.md](docs/subscription-format.md) 与示例 [configs/blacklist.example.txt](configs/blacklist.example.txt)。
+  - 支持更新周期：手动 / 每 6 小时 / 每 12 小时 / 每 24 小时（默认）/ 每 7 天；
+  - 支持直连或勾选经现有 SOCKS5 上游代理拉取；
+  - 自动拒绝空文件、HTML 错误页与内网 SSRF 地址；规则数量较上次锐减超 50% 时会自动保留旧规则并等待你人工确认；
+  - 若黑名单覆盖了已有白名单，白名单**不会被删除**，而是保留并醒目标记「**被黑名单覆盖**」及冲突来源。
+
+### 5. 本地网络检测（Nintendo Switch / Switch 2）
+
+部分设备联网时会访问固定的连通性检测域名。在「**系统设置 → 本地网络检测 · Nintendo Switch / Switch 2**」中：
+
+1. 功能**默认关闭**，按需手动开启；
+2. 开启后仅对 `ctest.cdn.nintendo.net`、`ctest.p01.ctest.srv.nintendo.net`、`ctest-ipv6.p01.ctest.srv.nintendo.net` 这 3 个**精确域名**执行本地 DNS 重定向（返回当前 `gateway_ipv4`）和固定 HTTP `200 ok` 响应（严格 2 字节 `6F 6B`，零外网连接）；
+3. 其他路径、非 `GET` 请求和 HTTPS 请求仍会被直接拒绝，不会借此获得外网访问权限；
+4. 点击「**一键自检（网关内部逻辑）**」可验证网关自身 DNS 与 HTTP 响应头/正文；外部客户端测试命令及详情见 [docs/nintendo-connectivity-check.md](docs/nintendo-connectivity-check.md)。
 
 ---
 
@@ -582,7 +624,15 @@ docker restart sniproxy-gateway
 
 ---
 
-## 十二、上游致谢与开源协议
+## 十二、v1.0.0 专项使用与升级文档
+
+- [黑名单订阅格式规范与社区维护指南](docs/subscription-format.md) · 示例文件：[configs/blacklist.example.txt](configs/blacklist.example.txt)
+- [Nintendo Switch / Switch 2 本地网络检测使用说明](docs/nintendo-connectivity-check.md)
+- [从 v0.1.0-beta.2 无损升级至 v1.0.0 与一键回滚说明](docs/upgrade-v1.0.0.md)
+
+---
+
+## 十三、上游致谢与开源协议
 
 - **上游项目**：[mosajjal/sniproxy](https://github.com/mosajjal/sniproxy)（基线版本 `v2.5.0`，commit `c82caf725283a61778db840fe19c0c2938f9e98d`）
 - **上游同步说明**：见 [docs/upstream-sync.md](docs/upstream-sync.md)

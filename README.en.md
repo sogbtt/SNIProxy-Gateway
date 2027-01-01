@@ -28,7 +28,10 @@ SNIProxy-Gateway runs as a single Docker container with its own dedicated LAN IP
 
 ## 2. Features
 
-- **Strict DNS domain whitelist**: Whitelisted domains resolve to the gateway's LAN IP; non-whitelisted queries are rejected locally (`NXDOMAIN` / `REFUSED`) with zero upstream DNS queries.
+- **Tiered domain policy (Blacklist > Whitelist > Default Deny)**: Powered by a reversed-label DNS suffix trie. Blacklisted domains are strictly blocked (no bypassing via exact/wildcard whitelist combinations) and cannot be one-click whitelisted.
+- **Domain blacklist & remote subscriptions**: Manage local block rules (batch add/delete, import/export, hit stats) and subscribe to plain-text `https://` lists with automatic dedup, SSRF/redirect protection, persistent local cache, shrink-anomaly guard, and optional SOCKS5 fetch.
+- **Pending domains queue & log noise suppression**: Dedicated approval page showing only unknown domains from authorized clients; one-click exact allow or local block removes them immediately. High-frequency blacklist hits are bounded-aggregated and hidden from normal logs by default.
+- **Optional local connectivity check (Nintendo Switch / Switch 2)**: Disabled by default. When enabled, serves local DNS redirection (`gateway_ipv4`) and exact 2-byte HTTP `200 ok` (`6F 6B`) solely for the 3 Nintendo connectivity check domains with zero external connections.
 - **Transparent HTTPS SNI passthrough**: Routes TLS traffic by reading the SNI header without decrypting traffic.
 - **No root certificate needed**: Works with consoles, IoT devices, and locked-down clients.
 - **HTTP proxy**: Applies the exact same whitelist checks against HTTP `Host` headers.
@@ -50,17 +53,21 @@ SNIProxy-Gateway runs as a single Docker container with its own dedicated LAN IP
 
 Captured from a live instance using demo/redacted data (the UI is in Simplified Chinese):
 
-| Overview | Domain Whitelist |
+| Overview | Pending Domains |
 | :---: | :---: |
-| ![Overview](docs/screenshots/01-overview-desktop.png) | ![Domain Whitelist](docs/screenshots/02-domains-desktop.png) |
+| ![Overview](docs/screenshots/v1-01-overview-desktop.png) | ![Pending Domains](docs/screenshots/v1-02-pending-desktop.png) |
 
-| Access Logs (Denied + Aggregated) | Client Management |
+| Whitelist (Conflict Warning) | Blacklist (Local Rules & Hits) |
 | :---: | :---: |
-| ![Access Logs](docs/screenshots/03-logs-desktop.png) | ![Client Management](docs/screenshots/04-clients-desktop.png) |
+| ![Whitelist](docs/screenshots/v1-03-whitelist-conflict-desktop.png) | ![Blacklist Local](docs/screenshots/v1-04-blacklist-local-desktop.png) |
 
-| System Settings | Mobile Access Logs (Cards) |
+| Remote Subscriptions | Access Logs (Blacklist Protected) |
 | :---: | :---: |
-| ![System Settings](docs/screenshots/05-settings-desktop.png) | ![Mobile Access Logs](docs/screenshots/07-logs-mobile.png) |
+| ![Subscriptions](docs/screenshots/v1-05-blacklist-subs-desktop.png) | ![Logs Blacklist](docs/screenshots/v1-07-logs-blacklist-desktop.png) |
+
+| Local Connectivity Check Self-Test | Mobile Pending Domains |
+| :---: | :---: |
+| ![Connectivity Self-Test](docs/screenshots/v1-08-connectivity-selftest-desktop.png) | ![Mobile Pending](docs/screenshots/v1-09-pending-mobile.png) |
 
 ---
 
@@ -156,7 +163,15 @@ For offline `.tar` imports (from [Releases](https://github.com/sogbtt/SNIProxy-G
 
 ---
 
-## 7. Quick Verification
+## 7. Daily Usage: Pending, Blacklist, Subscriptions & Local Check
+
+- **Pending Domains (`待授权域名`)**: Review unknown domains requested by authorized clients and approve them as exact whitelist entries or send them to the local blacklist. Once handled, they leave the pending queue immediately.
+- **Blacklist & Remote Subscriptions (`域名黑名单`)**: Manage local exact/wildcard block rules with hit counts, or add plain-text `https://` subscription URLs (manual / `6h` / `12h` / `24h` / `7d`, direct or SOCKS5). See [docs/subscription-format.md](docs/subscription-format.md) and [configs/blacklist.example.txt](configs/blacklist.example.txt). If a blacklist rule overlaps an existing whitelist rule, the whitelist entry is kept and flagged as overridden.
+- **Local Connectivity Check (`系统设置 → 本地网络检测`)**: Off by default. Enable it to answer DNS and exact HTTP `GET /` (`200 ok`, `6F 6B`, `X-Organization: Nintendo`) locally for `ctest.cdn.nintendo.net`, `ctest.p01.ctest.srv.nintendo.net`, and `ctest-ipv6.p01.ctest.srv.nintendo.net` without any internet access. See [docs/nintendo-connectivity-check.md](docs/nintendo-connectivity-check.md).
+
+---
+
+## 8. Quick Verification
 
 **Windows PowerShell:**
 ```powershell
@@ -190,7 +205,15 @@ curl -I --resolve github.com:443:192.168.1.53 https://github.com/       # Expect
 
 ---
 
-## 9. Upstream Attribution & License
+## 10. v1.0.0 Feature & Upgrade Docs
+
+- [Blacklist Subscription Format Spec](docs/subscription-format.md) · Example: [configs/blacklist.example.txt](configs/blacklist.example.txt)
+- [Nintendo Switch / Switch 2 Local Connectivity Check Guide](docs/nintendo-connectivity-check.md)
+- [Lossless Upgrade & Rollback Guide](docs/upgrade-v1.0.0.md)
+
+---
+
+## 10. Upstream Attribution & License
 
 - **Upstream project**: [mosajjal/sniproxy](https://github.com/mosajjal/sniproxy) (`v2.5.0`, commit `c82caf725283a61778db840fe19c0c2938f9e98d`)
 - **Upstream sync guide**: [docs/upstream-sync.md](docs/upstream-sync.md)

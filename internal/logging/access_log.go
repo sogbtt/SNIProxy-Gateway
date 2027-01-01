@@ -31,8 +31,9 @@ type AccessEntry struct {
 	QueryType string        `json:"query_type,omitempty"` // DNS 记录类型，如 A / AAAA / HTTPS
 	Action    policy.Action `json:"action"`
 	Reason    policy.Reason `json:"reason"`
-	TargetIP  string        `json:"target_ip,omitempty"`
-	Detail    string        `json:"detail,omitempty"`
+	TargetIP  string              `json:"target_ip,omitempty"`
+	Detail    string              `json:"detail,omitempty"`
+	Sources   []policy.RuleSource `json:"sources,omitempty"`
 }
 
 // Options 配置有界访问日志存储。
@@ -74,30 +75,36 @@ type AggregatedDomainEntry struct {
 
 // Filter 定义访问日志检索过滤条件。
 type Filter struct {
-	Protocol string
-	Action   policy.Action
-	Reason   policy.Reason
-	ClientIP string
-	Domain   string
-	Keyword  string // 匹配 domain / client_ip / detail / reason
-	Limit    int
+	Protocol      string
+	Action        policy.Action
+	Reason        policy.Reason
+	Category      string // all / allowed / pending / blacklisted / client_denied / local / other
+	HideBlacklist bool   // 为 true 且未显式筛选 blacklisted 时隐藏黑名单记录
+	ClientIP      string
+	Domain        string
+	Keyword       string // 匹配 domain / client_ip / detail / reason
+	Limit         int
 }
 
 // Store 是并发安全的有界访问日志存储器。
 type Store struct {
-	mu           sync.RWMutex
-	entries      []AccessEntry
-	head         int
-	count        int
-	capacity     int
-	retention    time.Duration
-	filePath     string
-	maxFileBytes int64
-	file         *os.File
-	fileSize     int64
-	logger       *zerolog.Logger
-	nextID       atomic.Uint64
-	clientStats  map[string]*ClientActivity
+	mu               sync.RWMutex
+	entries          []AccessEntry
+	head             int
+	count            int
+	capacity         int
+	retention        time.Duration
+	filePath         string
+	maxFileBytes     int64
+	file             *os.File
+	fileSize         int64
+	logger           *zerolog.Logger
+	nextID           atomic.Uint64
+	clientStats      map[string]*ClientActivity
+	pending          map[string]*pendingDomainAcc
+	blacklistAgg     map[string]*BlacklistHitStat
+	blacklistLastLog map[string]time.Time
+	ruleHits         map[string]*RuleHitStat
 }
 
 // NewStore 初始化有界访问日志存储器。
@@ -118,7 +125,11 @@ func NewStore(opts Options) (*Store, error) {
 		filePath:     strings.TrimSpace(opts.FilePath),
 		maxFileBytes: maxBytes,
 		logger:       opts.Logger,
-		clientStats:  make(map[string]*ClientActivity),
+		clientStats:      make(map[string]*ClientActivity),
+		pending:          make(map[string]*pendingDomainAcc),
+		blacklistAgg:     make(map[string]*BlacklistHitStat),
+		blacklistLastLog: make(map[string]time.Time),
+		ruleHits:         make(map[string]*RuleHitStat),
 	}
 
 	if s.filePath != "" {
@@ -158,13 +169,16 @@ func (s *Store) Record(entry AccessEntry) AccessEntry {
 	entry.ID = s.nextID.Add(1)
 
 	s.mu.Lock()
-	idx := (s.head + s.count) % s.capacity
-	if s.count < s.capacity {
-		s.entries[idx] = entry
-		s.count++
-	} else {
-		s.entries[s.head] = entry
-		s.head = (s.head + 1) % s.capacity
+	writeDetailed := s.recordTrackerLocked(entry)
+	if writeDetailed {
+		idx := (s.head + s.count) % s.capacity
+		if s.count < s.capacity {
+			s.entries[idx] = entry
+			s.count++
+		} else {
+			s.entries[s.head] = entry
+			s.head = (s.head + 1) % s.capacity
+		}
 	}
 	if entry.ClientIP != "" {
 		// 限制活跃客户端统计表容量上限（4096）防止异常扫段耗尽软路由内存
@@ -178,7 +192,7 @@ func (s *Store) Record(entry AccessEntry) AccessEntry {
 				act.LastSeen = entry.Timestamp
 			}
 			act.TotalRequests++
-			if entry.Action == policy.ActionAllow {
+			if entry.Action == policy.ActionAllow || entry.Action == policy.ActionLocal {
 				act.AllowedRequests++
 			} else {
 				act.DeniedRequests++
@@ -193,10 +207,12 @@ func (s *Store) Record(entry AccessEntry) AccessEntry {
 			}
 		}
 	}
-	s.appendFileLocked(entry)
+	if writeDetailed {
+		s.appendFileLocked(entry)
+	}
 	s.mu.Unlock()
 
-	if s.logger != nil {
+	if writeDetailed && s.logger != nil {
 		evt := s.logger.Info()
 		if entry.Action == policy.ActionDeny {
 			evt = s.logger.Warn()
@@ -253,6 +269,7 @@ func (s *Store) Query(f Filter) []AccessEntry {
 	}
 	kw := strings.ToLower(strings.TrimSpace(f.Keyword))
 	proto := strings.ToLower(strings.TrimSpace(f.Protocol))
+	catFilter := strings.ToLower(strings.TrimSpace(f.Category))
 	client := strings.TrimSpace(f.ClientIP)
 	domFilter := strings.ToLower(strings.TrimSpace(f.Domain))
 
@@ -266,6 +283,14 @@ func (s *Store) Query(f Filter) []AccessEntry {
 		e := s.entries[(s.head+i)%s.capacity]
 		if !cutoff.IsZero() && e.Timestamp.Before(cutoff) {
 			break
+		}
+		entryCat := CategoryOf(e)
+		if catFilter != "" && catFilter != "all" {
+			if entryCat != catFilter {
+				continue
+			}
+		} else if f.HideBlacklist && entryCat == "blacklisted" {
+			continue
 		}
 		if proto != "" && strings.ToLower(e.Protocol) != proto {
 			continue
