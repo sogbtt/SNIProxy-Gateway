@@ -87,10 +87,23 @@ func (c *Config) sniLookupName(sni string) string {
 	return sni
 }
 
+// HandleTLSConn 对外暴露单条 TLS 连接处理入口，便于测试与集成复用。
+func HandleTLSConn(c *Config, conn net.Conn, l zerolog.Logger) error {
+	return handleTLS(c, conn, l)
+}
+
 // handleTLS handles the incoming TLS connection
 func handleTLS(c *Config, conn net.Conn, l zerolog.Logger) error {
-	c.ReceivedHTTPS.Inc(1)
+	if c.ReceivedHTTPS != nil {
+		c.ReceivedHTTPS.Inc(1)
+	}
 	defer func() { _ = conn.Close() }()
+
+	strict := c.GatewayHooks != nil && c.GatewayHooks.StrictMode()
+	if strict {
+		release := c.GatewayHooks.TrackConnection("https")
+		defer release()
+	}
 
 	bufPtr := tlsBufferPool.Get().(*[]byte)
 	incoming := *bufPtr
@@ -103,6 +116,9 @@ func handleTLS(c *Config, conn net.Conn, l zerolog.Logger) error {
 	}
 	n, err := readClientHello(conn, incoming)
 	if err != nil {
+		if strict {
+			c.GatewayHooks.RecordAccess("https", conn.RemoteAddr(), "", false, "client_hello_read_failed", "", err.Error())
+		}
 		l.Error().Err(err).Msg("failed to read from connection")
 		return err
 	}
@@ -113,49 +129,75 @@ func handleTLS(c *Config, conn net.Conn, l zerolog.Logger) error {
 
 	sni, err := GetHostname(incoming[:n])
 	if err != nil {
+		if strict {
+			c.GatewayHooks.RecordAccess("https", conn.RemoteAddr(), "", false, "missing_sni", "", err.Error())
+		}
 		l.Error().Err(err).Msg("failed to extract SNI")
 		return err
 	}
-	if !isValidFQDN(sni) {
-		l.Warn().Msgf("Invalid SNI: %s", sni)
-		return nil
-	}
-	connInfo := acl.ConnInfo{
-		SrcIP:  conn.RemoteAddr(),
-		Domain: sni,
-	}
-	if err := acl.MakeDecision(&connInfo, c.ACL); err != nil {
-		l.Error().Err(err).Msg("ACL decision failed")
-		return err
-	}
 
-	if connInfo.Decision == acl.Reject {
-		l.Warn().Msgf("ACL rejection srcip=%s", conn.RemoteAddr().String())
-		return nil
-	}
-	// check SNI against domainlist for an extra layer of security
-	if connInfo.Decision == acl.OriginIP {
-		l.Warn().Str("sni", sni).Str("srcip", conn.RemoteAddr().String()).Msg("connection request rejected since it's not allowed as per ACL.. resetting TCP")
-		return nil
-	}
 	rPort := getPortFromConn(conn) // by default, we'll use the listening port as the destination port
 	var rAddr net.IP
-	if connInfo.Decision == acl.Override {
-		l.Debug().Msgf("overriding destination with %s as per override ACL", connInfo.DstIP.String())
-		rAddr = connInfo.DstIP.IP
-		rPort = connInfo.DstIP.Port
-	} else {
-		// Keep the original SNI for ACLs and the forwarded ClientHello.
-		rAddrTmp, err := c.DNSClient.lookupDomain(c.sniLookupName(sni), c.PreferredVersion)
+
+	if strict {
+		allowed, normSNI, reason := c.GatewayHooks.AuthorizeHTTPS(conn.RemoteAddr(), sni)
+		if !allowed {
+			l.Warn().Str("sni", sni).Str("srcip", conn.RemoteAddr().String()).Str("reason", reason).Msg("strict gateway rejected HTTPS connection")
+			return nil
+		}
+		lookupTarget := c.sniLookupName(normSNI)
+		rAddrTmp, err := c.GatewayHooks.ResolveUpstreamIP(lookupTarget)
 		if err != nil {
-			l.Warn().Err(err).Str("sni", sni).Msg("failed to resolve domain")
+			c.GatewayHooks.RecordAccess("https", conn.RemoteAddr(), normSNI, false, "upstream_dns_failed", "", err.Error())
+			l.Warn().Err(err).Str("sni", normSNI).Msg("failed to resolve domain via gateway upstream DNS")
 			return err
 		}
-		if isSelf(c, rAddrTmp) && !c.AllowConnToLocal {
-			l.Info().Msg("connection to private IP or self ignored")
+		if err := c.GatewayHooks.ValidateDestinationIP(conn.RemoteAddr(), "https", normSNI, rAddrTmp); err != nil {
+			l.Warn().Err(err).Str("sni", normSNI).Str("dstip", rAddrTmp.String()).Msg("strict gateway blocked destination IP")
 			return nil
 		}
 		rAddr = rAddrTmp.AsSlice()
+		c.GatewayHooks.RecordAccess("https", conn.RemoteAddr(), normSNI, true, "allowed", rAddr.String(), "")
+	} else {
+		if !isValidFQDN(sni) {
+			l.Warn().Msgf("Invalid SNI: %s", sni)
+			return nil
+		}
+		connInfo := acl.ConnInfo{
+			SrcIP:  conn.RemoteAddr(),
+			Domain: sni,
+		}
+		if err := acl.MakeDecision(&connInfo, c.ACL); err != nil {
+			l.Error().Err(err).Msg("ACL decision failed")
+			return err
+		}
+
+		if connInfo.Decision == acl.Reject {
+			l.Warn().Msgf("ACL rejection srcip=%s", conn.RemoteAddr().String())
+			return nil
+		}
+		// check SNI against domainlist for an extra layer of security
+		if connInfo.Decision == acl.OriginIP {
+			l.Warn().Str("sni", sni).Str("srcip", conn.RemoteAddr().String()).Msg("connection request rejected since it's not allowed as per ACL.. resetting TCP")
+			return nil
+		}
+		if connInfo.Decision == acl.Override {
+			l.Debug().Msgf("overriding destination with %s as per override ACL", connInfo.DstIP.String())
+			rAddr = connInfo.DstIP.IP
+			rPort = connInfo.DstIP.Port
+		} else {
+			// Keep the original SNI for ACLs and the forwarded ClientHello.
+			rAddrTmp, err := c.DNSClient.lookupDomain(c.sniLookupName(sni), c.PreferredVersion)
+			if err != nil {
+				l.Warn().Err(err).Str("sni", sni).Msg("failed to resolve domain")
+				return err
+			}
+			if isSelf(c, rAddrTmp) && !c.AllowConnToLocal {
+				l.Info().Msg("connection to private IP or self ignored")
+				return nil
+			}
+			rAddr = rAddrTmp.AsSlice()
+		}
 	}
 
 	l.Debug().Str("sni", sni).Str("srcip", conn.RemoteAddr().String()).Str("dstip", rAddr.String()).Msg("connection request accepted")
@@ -163,29 +205,37 @@ func handleTLS(c *Config, conn net.Conn, l zerolog.Logger) error {
 	// if the proxy is not set, or the destination IP is localhost, we'll use the OS's TCP stack and won't go through the SOCKS5 proxy
 	if c.Dialer == proxy.Direct || rAddr.IsLoopback() {
 		// with the manipulation of the source address, we can set the outbound interface
-		srcAddr := net.TCPAddr{
-			IP:   c.pickSrcAddr(c.PreferredVersion),
-			Port: 0,
+		var localTCPAddr *net.TCPAddr
+		if srcIP := c.pickSrcAddr(c.PreferredVersion); srcIP != nil {
+			localTCPAddr = &net.TCPAddr{IP: srcIP, Port: 0}
 		}
 		dialer := net.Dialer{
 			Timeout:   upstreamDialTimeout,
-			LocalAddr: &srcAddr,
+			LocalAddr: localTCPAddr,
 		}
 		target, err = dialer.Dial("tcp", net.JoinHostPort(rAddr.String(), strconv.Itoa(rPort)))
 		if err != nil {
+			if strict {
+				c.GatewayHooks.RecordAccess("https", conn.RemoteAddr(), sni, false, "upstream_connect_failed", rAddr.String(), err.Error())
+			}
 			l.Info().Msgf("could not connect to target with error: %s", err)
 			return err
 		}
 	} else {
 		target, err = c.Dialer.Dial("tcp", net.JoinHostPort(rAddr.String(), strconv.Itoa(rPort)))
 		if err != nil {
+			if strict {
+				c.GatewayHooks.RecordAccess("https", conn.RemoteAddr(), sni, false, "upstream_connect_failed", rAddr.String(), err.Error())
+			}
 			l.Info().Msgf("could not connect to target with error: %s", err)
 			return err
 		}
 	}
 	defer func() { _ = target.Close() }()
 
-	c.ProxiedHTTPS.Inc(1)
+	if c.ProxiedHTTPS != nil {
+		c.ProxiedHTTPS.Inc(1)
+	}
 	if _, err := target.Write(incoming[:n]); err != nil {
 		l.Error().Err(err).Msg("failed to write ClientHello to target")
 		return err
