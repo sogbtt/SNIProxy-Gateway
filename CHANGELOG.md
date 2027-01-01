@@ -6,7 +6,7 @@
 
 ### 修复问题
 - 修复 `Dockerfile` 中 `ARG TARGETARCH=amd64` 写死默认值导致 BuildKit 未按目标平台自动注入 `arm64` 的问题（此前 `v0.1.0-beta.1` 自动构建的 ARM64 镜像误含 `x86_64` 二进制）。
-- 在 `.github/workflows/ghcr.yml` 中同时发布 `{{version}}` 与 `v{{version}}` 标签，确保与 Git 标签和部署文档完全一致。
+- 规范 GHCR 镜像标签为 `0.1.0-beta.2`（`docker/metadata-action` 标准 semver 格式，无 `v` 前缀）以及 `beta` 预发布标签。
 - 在 `.github/workflows/release.yml` 中新增离线镜像 ELF 架构自动校验（`amd64: 0x3e` / `arm64: 0xb7`），并修复 `.env.example` 隐藏文件未打包上传的问题。
 
 ## [v0.1.0-beta.1] - 2027-01-01（首个公开预发布版本）
