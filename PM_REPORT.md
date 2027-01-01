@@ -9,11 +9,69 @@
 - **上游仓库**：`https://github.com/mosajjal/sniproxy`
 - **上游基线版本**：`v2.5.0`（commit `c82caf725283a61778db840fe19c0c2938f9e98d`）
 - **开发工具链**：Go `1.27.5 windows/amd64`、Git `2.56.1.windows.2`
-- **当前验收分支**：`develop`（已完成 2.2 遗留整改、第三阶段完整中文 Web 管理后台、第四阶段含 UI 双架构离线 Docker 镜像 tar 与真浏览器端到端验收）
+- **当前验收分支**：`develop`（已完成发布前最后一次 P0/P1 整改、全量回归与竞态测试、桌面/手机浏览器交互验收及最新双架构 Docker 镜像构建）
 
 ---
 
-## 二、阶段三 & 阶段四（完整中文管理后台 + 含 UI 双架构 Docker 测试版交付，当前提交）
+## 二、发布前最后一次整改（Pre-Release Polish，当前最新交付）
+
+针对 PM 对 `develop` `17fb5cf` 的有条件验收意见，经独立分支 `fix/pre-release-polish` 逐项完成整改、验证并合入 `develop`（零新增功能，不触碰真实路由器）：
+
+### 2.1 提交哈希清单（已全部合入 `develop`）
+
+| 顺序 | 提交哈希 | 类型与范围 | 整改对应项与摘要 |
+|---|---|---|---|
+| 1 | `01fa51c` | `fix(gateway)` | **P0-1 & P0-2**：修复 `SaveForRestart` 保存的待重启配置被后续 `MutateAndPersist` 热更新覆盖的问题（新增 `pendingRestartCfg` 与 `CopyHotReloadableFields`，落盘前自动合并已保存待重启字段与最新热更新字段）；严格区分「实际已保存待重启」与「仅尝试修改但被拒绝/取消」（`Stats.RecordReload` 仅记录重载错误，不再误标 `RestartRequired=true`，仅在 `SaveForRestart` 真正写盘成功后通过 `SetPendingRestart` 置位）；新增连续操作回归测试 `TestSaveForRestartPreservedAcrossMutationsAndCancelState` |
+| 2 | `5c60661` | `fix(security)` | **P0-3**：新增 `internal/gateway/redact.go`（`RedactURL` / `RedactString` / `RedactConfig` / `RestoreRedactedSecrets`），对配置导出（YAML）、设置回显、运行概览、访问日志及错误提示中的 SOCKS5 密码与上游 DNS URL 密码/敏感查询参数（`token`/`key`/`secret`/`pass` 等）全面脱敏为 `REDACTED`；恢复脱敏备份或提交脱敏设置表单时自动保留原主机的真实凭据（更换主机时拒绝复用 `REDACTED` 防跨主机泄露）；新增单元测试 `TestRedactURLAndString`、`TestRestoreRedactedSecretsPreservesCredentials` 与管理 API 测试 `TestManagement_CredentialRedactionAndRestorePreservation` |
+| 3 | `038b5fc` | `style(web)` | **P1-1 ~ P1-4**：在保持既有 Apple 风格前提下，将运行概览最近日志表格调整为单列宽卡片彻底消除横向滚动；修复客户端管理备注列中文逐字竖排问题（独立列宽与横向折行策略）；为手机端（`<= 820px`）访问日志新增专属卡片布局（`.mobile-log-list` / `.log-mcard`），域名、拦截原因与一键加白按钮无需横向滑动即可完整查看与操作（同时支持明细与同域名合并模式） |
+| 4 | `482d369` | `merge` | 将 `fix/pre-release-polish` 以 `--no-ff` 合入 `develop` 并清理临时分支 |
+| 5 | `ca8f8d1` | `docs(web)` | 使用最新 `develop` 二进制重新运行真实桌面（1440×900）与手机（390×844）浏览器交互验证，刷新全部 8 张截图至 `docs/screenshots/` |
+| 6 | *本次文档提交* | `docs` | 更新 `PM_REPORT.md` 汇总最新镜像 SHA-256 与全量验收结果 |
+
+### 2.2 最新双架构 Docker 测试镜像交付产物（本地 `dist/` 目录，基于 `develop` `ca8f8d1`）
+
+| 产物文件 | 架构 | 大小 | RepoTags | SHA-256 |
+|---|---|---|---|---|
+| `dist/sniproxy-gateway-v0.1.0-test-linux-amd64.tar` | `linux/amd64` | 17.42 MiB | `sniproxy-gateway:v0.1.0-test`, `sniproxy-gateway:v0.1.0-test-amd64` | `a0cc5529f8b78a45bb3721f27fa0836cc97f5be43bb5d1d64cc5e543c4b897c8` |
+| `dist/sniproxy-gateway-v0.1.0-test-linux-arm64.tar` | `linux/arm64` | 16.25 MiB | `sniproxy-gateway:v0.1.0-test`, `sniproxy-gateway:v0.1.0-test-arm64` | `7746fc440d65c37991850d03f348dd83ffe317855f0bf2005b6a063d16f0f005` |
+| `dist/SHA256SUMS.txt` | — | 221 B | 校验清单（与上表完全一致） | — |
+
+本机静态完整性验证全部通过（静态 ELF64 无 `PT_INTERP`、Docker v1.2 `manifest.json` + Layer DiffID 校验、内置 Mozilla CA 根证书与 `Asia/Shanghai` / `UTC` TZif 时区文件、暴露端口 `53/udp`、`53/tcp`、`80/tcp`、`443/tcp`、`8088/tcp`）。
+
+### 2.3 最新自动化测试与 `-race` 竞态检测原始输出
+
+```text
+=== 常规全量测试 ===
+ok  	github.com/mosajjal/sniproxy/v2/internal/gateway	0.120s
+ok  	github.com/mosajjal/sniproxy/v2/internal/logging	0.049s
+ok  	github.com/mosajjal/sniproxy/v2/internal/management	0.718s
+ok  	github.com/mosajjal/sniproxy/v2/internal/policy	0.025s
+ok  	github.com/mosajjal/sniproxy/v2/tests	2.156s
+ok  	github.com/mosajjal/sniproxy/v2/cmd/sniproxy	0.064s
+ok  	github.com/mosajjal/sniproxy/v2/pkg/acl	14.079s
+ok  	github.com/mosajjal/sniproxy/v2/pkg/doh	0.020s
+
+=== -race 竞态检测全量测试 ===
+ok  	github.com/mosajjal/sniproxy/v2/internal/gateway	1.242s
+ok  	github.com/mosajjal/sniproxy/v2/internal/logging	1.089s
+ok  	github.com/mosajjal/sniproxy/v2/internal/management	5.832s
+ok  	github.com/mosajjal/sniproxy/v2/internal/policy	1.048s
+ok  	github.com/mosajjal/sniproxy/v2/tests	3.191s
+ok  	github.com/mosajjal/sniproxy/v2/cmd/sniproxy	1.078s
+EXIT_CODE=0
+```
+
+### 2.4 最新桌面端与手机端真实浏览器复测结果（`develop` `482d369`，端口 `127.0.0.1:18088`）
+
+- **P1-1 运行概览表格（1440×900）**：两个 `.table-wrap` 容器宽度 `1115.20px`，内部 `<table>` 宽度均为 `1115.20px`，**0 横向溢出**（详见 `docs/screenshots/01-overview-desktop.png`）。
+- **P1-2 客户端管理备注列（1440×900）**：中文备注单元格实测宽度 `273.91px`（高度 `48.80px` / `58.10px`），自然横向排布，彻底消除中文竖排（详见 `docs/screenshots/04-clients-desktop.png`）。
+- **P0-2 取消待重启修改状态（1440×900）**：在系统设置页修改 `max_entries` 从 `5000` 为 `6000` → 弹出「需要重启容器后生效」确认框 → 点击「取消」→ `#restart-banner` 保持隐藏且磁盘 `gateway.yaml` 仍为 `max_entries: 5000`。
+- **P1-3 手机端访问日志卡片布局（390×844）**：桌面表格 `.logs-desktop-card` 自动隐藏，展示 7 张 `.log-mcard` 卡片；页面宽度 `375.20px <= 390px`（0 横向滚动）；`telemetry.ads.example.com` 与 `cdn.blocked-update.example.net` 卡片内域名、红底「域名未在白名单」原因及蓝色「一键加白」按钮（右边界 `346.40px <= 390px`）均无需滑动即可直接查看与点击（详见 `docs/screenshots/07-logs-mobile.png`）。
+- **桌面端与手机端一键加白及磁盘持久化**：桌面端合并视图加白 `store.playstation.com`、手机端卡片加白 `telemetry.ads.example.com`、桌面端新增并删除 `api.github.com` 均即时生效；停止服务后核查磁盘 `gateway.yaml`，确认两项均以 `match_type: exact` 持久化保存，且已删除域名不再残留。
+
+---
+
+## 三、前期阶段三 & 阶段四验收记录（`17fb5cf`）
 
 ### 2.1 提交哈希清单（已全部合入 `develop`）
 
