@@ -9,11 +9,57 @@
 - **上游仓库**：`https://github.com/mosajjal/sniproxy`
 - **上游基线版本**：`v2.5.0`（commit `c82caf725283a61778db840fe19c0c2938f9e98d`）
 - **开发工具链**：Go `1.27.5 windows/amd64`、Git `2.56.1.windows.2`
-- **当前验收分支**：`fix/phase-2-review`（基于 `develop` `6950334` 切出）
+- **当前验收分支**：`develop`（已完成 2.1 收尾整改合并与 Docker 测试版本交付准备）
 
 ---
 
-## 二、阶段 2.1 整改验收记录（当前提交）
+## 二、阶段 2.2（2.1 收尾整改 + Docker 测试版本交付，当前提交）
+
+### 2.2.1 新增提交哈希清单（已全部合入 `develop`）
+
+| 顺序 | 提交哈希 | 类型与范围 | 内容摘要 |
+|---|---|---|---|
+| 1 | `dad5a52` | `fix(gateway)` | 为每个不可变 `RuntimeState` 绑定专属 `*http.Transport` 并在热更新切换后调用 `CloseIdleConnections()`，彻底修复 HTTP 连接池跨配置版本复用问题；新增 `TestReview_HTTPPoolIsolatedAcrossConfigVersions` |
+| 2 | `4398d10` | `fix(deploy)` | 精确修正 `gw_priority` 的版本要求为 **Docker Engine >= 28.0.0（API >= 1.48）且 Docker Compose >= v2.33.0** |
+| 3 | `cdd1dec` | `fix(gateway)` | 新增 `ParseLogLevel` 严格校验并在启动与热更新时同步生效 `zerolog.SetGlobalLevel`，修复 `logging.level` 热更新未生效问题；新增 `TestHotReloadLogLevelTakesEffect` |
+| 4 | `1babf68` | `merge` | 将 `fix/phase-2-review` 全部整改合并至 `develop` |
+| 5 | `bfbb4cb` | `build(docker)` | 更新 `Dockerfile`（兼容 Go 1.27，内置 CA 根证书与时区，默认严格模式入口），新增离线跨平台 Docker v1.2 镜像打包与自检工具 `scripts/build-docker-tar.go` 与 `scripts/build-release-images.ps1` |
+| 6 | `7a6c103` | `docs(deploy)` | 新增最简可运行配置 `deployments/docker/gateway.minimal.yaml`（已纳入单测校验）、统一 Compose 默认镜像标签 `sniproxy-gateway:v0.1.0-test`、新增中文部署手册 `docs/deployment-zh.md` |
+| 7 | `dd22099` | `merge` | 将 `feature/docker-test-release` 合并至 `develop` |
+| 8 | *本次文档提交* | `docs` | 更新 `PM_REPORT.md` 记录 2.2 收尾整改与 Docker 离线镜像 tar 产物信息 |
+
+### 2.2.2 Docker 测试版交付产物（本地 `dist/` 目录，已通过静态完整性与 ELF 自检）
+
+| 产物文件 | 架构 | 大小 | RepoTags | SHA-256 |
+|---|---|---|---|---|
+| `dist/sniproxy-gateway-v0.1.0-test-linux-amd64.tar` | `linux/amd64` | 16.53 MiB | `sniproxy-gateway:v0.1.0-test`, `sniproxy-gateway:v0.1.0-test-amd64` | `8753e91ef3cb37829d89f952472b629e04dc9552b84ce1d5583af4011bb78913` |
+| `dist/sniproxy-gateway-v0.1.0-test-linux-arm64.tar` | `linux/arm64` | 15.43 MiB | `sniproxy-gateway:v0.1.0-test`, `sniproxy-gateway:v0.1.0-test-arm64` | `4a77863cbe51826b5ccf7eaa6d0663042b336f6fb31a23a1e245e3c2df2c7f2a` |
+| `dist/SHA256SUMS.txt` | — | 221 B | 校验清单 | — |
+
+**已在本机完成的产物校验**：
+- 静态 ELF64 校验：验证 `amd64` (`EM_X86_64`) 与 `arm64` (`EM_AARCH64`) 均无 `PT_INTERP` 动态链接器依赖，且 `/sniproxy` 权限为 `0755`；
+- Docker v1.2 `docker save`/`load` 格式校验：验证 `manifest.json`、`repositories`、`<config>.json` 哈希一致、`layer.tar` SHA-256 与 `rootfs.diff_ids[0]` 完全匹配；
+- 内嵌 Mozilla 根证书校验：`etc/ssl/certs/ca-certificates.crt` 通过 `x509.CertPool.AppendCertsFromPEM` 解析验证（确保容器内 DoH/DoT 正常工作）；
+- 配套部署文件：`deployments/docker/gateway.minimal.yaml`（通过 `TestLoadExampleConfig` 严格校验）、`deployments/docker/docker-compose.yml`、`deployments/docker/docker-compose.gw-priority.yml`、`docs/deployment-zh.md`。
+
+### 2.2.3 2.2 合并前全量回归测试原始摘要
+```text
+=== UNIT & E2E ===
+ok  	github.com/mosajjal/sniproxy/v2/internal/gateway	0.041s
+ok  	github.com/mosajjal/sniproxy/v2/internal/logging	0.043s
+ok  	github.com/mosajjal/sniproxy/v2/internal/policy	0.037s
+ok  	github.com/mosajjal/sniproxy/v2/tests	2.081s
+ok  	github.com/mosajjal/sniproxy/v2/cmd/sniproxy	0.055s
+=== RACE ===
+ok  	github.com/mosajjal/sniproxy/v2/internal/gateway	1.073s
+ok  	github.com/mosajjal/sniproxy/v2/internal/logging	1.057s
+ok  	github.com/mosajjal/sniproxy/v2/internal/policy	1.042s
+ok  	github.com/mosajjal/sniproxy/v2/tests	3.083s
+```
+
+---
+
+## 三、阶段 2.1 整改验收记录（已合入 `develop`）
 
 ### 2.1 提交哈希清单（`develop..fix/phase-2-review`）
 
@@ -141,12 +187,13 @@ BUILD_EXIT=linux/amd64:0,linux/arm64:0,windows/amd64:0
 
 ---
 
-## 四、尚未验证项目（待 Docker / OpenWrt 真机环境验证）
+## 五、尚未验证项目（待 Docker / OpenWrt 真机环境验证）
 
 当前开发机为无 Docker 的 Windows 环境，以下项目**均如实标记为「待验证」**：
 
-1. **待验证**：Docker Engine / Compose 在 OpenWrt 24.10.0 实际创建 `00_gw_egress_bridge` 与 `99_gw_lan_macvlan`（确认无 Macvlan IPAM 冲突）及 `gw_priority` 覆盖文件生效情况。
-2. **待验证**：在真实 `scratch` 容器运行环境下执行 `deployments/openwrt/verify-network.sh`，通过 `nsenter` 或 `/proc/<PID>/net/route` 实测确认内核默认路由指向 `172.28.0.1` 且 LAN 客户端回包走 Macvlan。
-3. **待验证**：OpenWrt 宿主机 `dnsmasq (53)`、`LuCI (80/443)` 零端口冲突，及与 MOMO / sing-box 透明代理长期共存时无 DNS 劫持/代理回环。
-4. **待验证**：真实 PS5 设备接入隔离网关后的客户端真实源 IP 识别（`192.168.1.99`）、白名单放行、非白名单阻断、宿主机抓包 DNS 零外泄、公网 GitHub 下载重定向/断点续传及容器停止后断网回归。
-5. **待验证**：Linux 容器内发送 `SIGHUP` 信号触发热重载及重启字段告警日志实测。
+1. **待验证**：在真实 OpenWrt Docker 宿主机上执行 `docker load -i sniproxy-gateway-v0.1.0-test-linux-<arch>.tar` 实际导入镜像并拉起容器（本机已完成 Docker v1.2 tar 结构、DiffID、ELF 静态链接头及内置 CA 证书包的静态校验）。
+2. **待验证**：Docker Engine / Compose 在 OpenWrt 24.10.0 实际创建 `00_gw_egress_bridge` 与 `99_gw_lan_macvlan`（确认无 Macvlan IPAM 冲突）及 `gw_priority` 覆盖文件（Docker >= 28.0 / Compose >= v2.33）生效情况。
+3. **待验证**：在真实 `scratch` 容器运行环境下执行 `deployments/openwrt/verify-network.sh`，通过 `nsenter` 或 `/proc/<PID>/net/route` 实测确认内核默认路由指向 `172.28.0.1` 且 LAN 客户端回包走 Macvlan。
+4. **待验证**：OpenWrt 宿主机 `dnsmasq (53)`、`LuCI (80/443)` 零端口冲突，及与 MOMO / sing-box 透明代理长期共存时无 DNS 劫持/代理回环。
+5. **待验证**：真实 PS5 设备接入隔离网关后的客户端真实源 IP 识别（`192.168.1.99`）、白名单放行、非白名单阻断、宿主机抓包 DNS 零外泄、公网 GitHub 下载重定向/断点续传及容器停止后断网回归。
+6. **待验证**：Linux 容器内发送 `SIGHUP`（`docker kill -s HUP sniproxy-gateway`）触发热重载及重启字段告警日志实测。
