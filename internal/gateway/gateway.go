@@ -129,17 +129,18 @@ func WithConfigPath(path string) Option {
 // Gateway 是严格白名单隔离网关的核心协调器，实现 sniproxy.GatewayHooks。
 // 所有安全策略、客户端白名单、目标 IP 拦截与上游 DNS 均在服务对外监听前同步完成初始化。
 type Gateway struct {
-	configPath       string
-	logger           zerolog.Logger
-	policyEngine     *policy.Engine
-	logStore         *logging.Store
-	stats            *Stats
-	state            atomic.Pointer[RuntimeState]
-	proxyCfg         *sniproxy.Config
-	selfIPs          []netip.Addr
-	overrideResolver rdns.Resolver
-	overrideDialer   proxy.Dialer
-	reloadMu         sync.Mutex
+	configPath        string
+	logger            zerolog.Logger
+	policyEngine      *policy.Engine
+	logStore          *logging.Store
+	stats             *Stats
+	state             atomic.Pointer[RuntimeState]
+	proxyCfg          *sniproxy.Config
+	selfIPs           []netip.Addr
+	overrideResolver  rdns.Resolver
+	overrideDialer    proxy.Dialer
+	reloadMu          sync.Mutex
+	pendingRestartCfg *Config // 受 reloadMu 保护：记录已落盘但需重启才生效的磁盘配置，防止被后续热更新覆盖
 }
 
 // NewFromFile 从 YAML 配置文件同步初始化严格模式网关。
@@ -489,9 +490,20 @@ func (g *Gateway) applyConfigLocked(newCfg *Config, persist bool) error {
 	}
 
 	if persist && g.configPath != "" {
-		if err := SaveConfigFile(g.configPath, cp); err != nil {
+		// 若此前已通过 SaveForRestart 保存过待重启配置，仅将本次热更新字段合并进磁盘配置，
+		// 严格保留已保存的必须重启字段，防止后续热操作覆盖待重启配置。
+		diskCfg := cp
+		if g.pendingRestartCfg != nil {
+			merged := g.pendingRestartCfg.Clone()
+			CopyHotReloadableFields(merged, cp)
+			diskCfg = merged
+		}
+		if err := SaveConfigFile(g.configPath, diskCfg); err != nil {
 			g.stats.RecordReload(err)
 			return err
+		}
+		if g.pendingRestartCfg != nil {
+			g.pendingRestartCfg = diskCfg.Clone()
 		}
 	}
 
@@ -505,6 +517,9 @@ func (g *Gateway) applyConfigLocked(newCfg *Config, persist bool) error {
 	}
 	if g.logStore != nil {
 		g.logStore.SetRetention(cp.Logging.RetentionDuration())
+	}
+	if g.pendingRestartCfg == nil {
+		g.stats.SetPendingRestart(nil)
 	}
 	g.stats.RecordReload(nil)
 	return nil

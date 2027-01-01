@@ -295,6 +295,10 @@ func TestManagement_DomainsLogsQuickWhitelistClientsSettingsAndBackup(t *testing
 	if rec409.Code != http.StatusConflict {
 		t.Fatalf("changing restart-required field without confirm expected 409, got %d %s", rec409.Code, rec409.Body.String())
 	}
+	// 尚未确认落盘前，RestartRequired 必须保持 false（模拟取消保存）
+	if gw.StatsSnapshot().RestartRequired {
+		t.Fatal("RestartRequired must stay false when user has not confirmed SaveForRestart")
+	}
 	payload.ConfirmRestartSave = true
 	recSaveRestart := doReq(t, h, http.MethodPut, "/api/v1/settings", admin, cookie, csrf, payload)
 	if recSaveRestart.Code != http.StatusOK {
@@ -302,6 +306,14 @@ func TestManagement_DomainsLogsQuickWhitelistClientsSettingsAndBackup(t *testing
 	}
 	if !gw.StatsSnapshot().RestartRequired {
 		t.Fatal("expected RestartRequired=true after saving restart-required setting")
+	}
+
+	// 连续操作验证：保存待重启配置后再通过管理后台新增白名单，不得覆盖已保存的 max_entries=2000
+	recAddAfter := doReq(t, h, http.MethodPost, "/api/v1/domains", admin, cookie, csrf, map[string]any{
+		"pattern": "keep-pending.example.org", "match_type": "exact", "enabled": true,
+	})
+	if recAddAfter.Code != http.StatusCreated {
+		t.Fatalf("add domain after SaveForRestart failed: %d %s", recAddAfter.Code, recAddAfter.Body.String())
 	}
 
 	// 7. 备份导出：绝不包含密码原文或 scrypt 凭据，且可重新加载验证持久化

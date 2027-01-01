@@ -120,7 +120,8 @@ func (g *Gateway) MutateAndPersist(mutate func(cur *Config) (*Config, error)) (*
 }
 
 // SaveForRestart 在 reloadMu 串行锁内保存包含必须重启字段的配置至磁盘，不篡改当前运行中内存态，
-// 并明确记录 PendingRestartFields 以便前端提示用户重启容器生效。
+// 并仅在实际落盘成功后才记录 PendingRestartFields 与 pendingRestartCfg，
+// 确保后续 MutateAndPersist 热更新会保留这些待重启字段而不互相覆盖。
 func (g *Gateway) SaveForRestart(mutate func(cur *Config) (*Config, error)) ([]string, error) {
 	if mutate == nil {
 		return nil, fmt.Errorf("mutate callback is nil")
@@ -132,7 +133,12 @@ func (g *Gateway) SaveForRestart(mutate func(cur *Config) (*Config, error)) ([]s
 	if st == nil || st.Config == nil {
 		return nil, fmt.Errorf("gateway config is not initialized")
 	}
+	// 若已有已落盘待重启配置，基于该配置叠加修改以保留既有待重启项
 	base := st.Config.Clone()
+	if g.pendingRestartCfg != nil {
+		base = g.pendingRestartCfg.Clone()
+		CopyHotReloadableFields(base, st.Config)
+	}
 	nextCfg, err := mutate(base)
 	if err != nil {
 		return nil, err
@@ -147,10 +153,12 @@ func (g *Gateway) SaveForRestart(mutate func(cur *Config) (*Config, error)) ([]s
 	}
 	restartFields := DetectRestartRequiredChanges(st.Config, cp)
 	if len(restartFields) == 0 {
-		// 实际未改动需重启字段，直接走热更新并落盘
+		// 若需重启字段已改回与当前运行态一致，清除待重启挂起态并直接热更新落盘
+		g.pendingRestartCfg = nil
 		if err := g.applyConfigLocked(cp, true); err != nil {
 			return nil, err
 		}
+		g.stats.SetPendingRestart(nil)
 		return nil, nil
 	}
 	if g.configPath == "" {
@@ -159,9 +167,20 @@ func (g *Gateway) SaveForRestart(mutate func(cur *Config) (*Config, error)) ([]s
 	if err := SaveConfigFile(g.configPath, cp); err != nil {
 		return restartFields, err
 	}
-	// 仅落盘待重启，绝不修改内存态假生效，同时记录待重启字段状态
-	g.stats.RecordReload(&RestartRequiredError{Fields: restartFields})
+	// 实际写盘成功后才记录待重启配置与 PendingRestartFields，当前运行态不假生效
+	g.pendingRestartCfg = cp.Clone()
+	g.stats.SetPendingRestart(restartFields)
 	return restartFields, nil
+}
+
+// PendingRestartConfig 返回当前已落盘等待重启生效的配置副本；无待重启配置时返回 nil。
+func (g *Gateway) PendingRestartConfig() *Config {
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+	if g.pendingRestartCfg == nil {
+		return nil
+	}
+	return g.pendingRestartCfg.Clone()
 }
 
 // ExportConfigYAML 导出当前生效配置的 YAML（用于第三阶段备份与审计，不含管理员凭据）。

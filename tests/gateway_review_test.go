@@ -525,7 +525,8 @@ func TestReview_SOCKS5FailureInvalidCombosAndRestartGuard(t *testing.T) {
 		t.Fatalf("expected HTTPSUpstreamFailed=1, got %+v", st)
 	}
 
-	// C. 热更新修改必须重启字段 -> 返回 *gateway.RestartRequiredError，旧配置保持不变并标记 RestartRequired
+	// C. 热更新修改必须重启字段 -> 返回 *gateway.RestartRequiredError，旧配置保持不变；
+	// 且未实际调用 SaveForRestart 落盘时，RestartRequired 必须保持 false（区分试探取消与实际已保存待重启）
 	restartCfg := gw.Config()
 	restartCfg.Network.BindHTTP = "127.0.0.1:18080"
 	restartCfg.Logging.MaxEntries = 50000
@@ -541,8 +542,8 @@ func TestReview_SOCKS5FailureInvalidCombosAndRestartGuard(t *testing.T) {
 		t.Fatalf("active config must remain unchanged after restart-required rejection")
 	}
 	stAfter := gw.StatsSnapshot()
-	if !stAfter.RestartRequired || len(stAfter.PendingRestartFields) != 2 {
-		t.Fatalf("expected RestartRequired=true with 2 pending fields, got %+v", stAfter)
+	if stAfter.RestartRequired || len(stAfter.PendingRestartFields) != 0 {
+		t.Fatalf("rejected hot-reload without SaveForRestart must not mark RestartRequired=true, got %+v", stAfter)
 	}
 }
 
