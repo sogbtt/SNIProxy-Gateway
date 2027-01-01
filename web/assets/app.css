@@ -721,6 +721,24 @@ html, body {
   text-overflow: ellipsis;
 }
 
+.data-table td.col-domain-rule {
+  white-space: normal !important;
+  max-width: 300px !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  word-break: break-word;
+}
+
+.data-table.compact-table th,
+.data-table.compact-table td {
+  padding: 9px 7px;
+  font-size: 12.5px;
+}
+
+.data-table.compact-table td.mono {
+  max-width: 190px;
+}
+
 .data-table td.text-muted {
   min-width: 88px;
 }

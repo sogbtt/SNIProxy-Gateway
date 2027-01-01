@@ -431,7 +431,7 @@
           conflictHTML = `<div class="conflict-tag" title="${esc(srcs)}"><span class="badge badge-orange">${label}</span> ${esc(srcs)}</div>`;
         }
         return `<tr>
-          <td class="mono"><strong>${esc(d.pattern)}</strong>${conflictHTML}</td>
+          <td class="mono col-domain-rule"><strong>${esc(d.pattern)}</strong>${conflictHTML}</td>
           <td>${mtBadge}</td>
           <td>${d.group ? `<span class="badge badge-gray">${esc(d.group)}</span>` : `<span class="text-muted">—</span>`}</td>
           <td class="text-muted">${esc(d.note || "—")}</td>

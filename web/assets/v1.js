@@ -4,6 +4,7 @@
   const C = window.GWCore;
   if (!C) return;
   const { $, esc, api, showToast, openModal, formatTime, formatDateTime, loadOverview } = C;
+  const hasValidTime = (iso) => Boolean(iso && !String(iso).startsWith("0001-01-01"));
 
   let blkSubTab = "local";
   let localBlkItems = [];
@@ -167,7 +168,7 @@
             <td>${mtBadge}</td>
             <td class="text-muted">${esc(b.note || "—")}</td>
             <td><strong>${b.hit_count || 0}</strong></td>
-            <td class="mono">${b.last_hit_at ? esc(formatDateTime(b.last_hit_at)) : "—"}</td>
+            <td class="mono">${hasValidTime(b.last_hit_at) ? esc(formatDateTime(b.last_hit_at)) : "—"}</td>
             <td>
               <label class="switch-label">
                 <input type="checkbox" class="js-blk-toggle" data-id="${esc(b.id)}" ${b.enabled ? "checked" : ""}>
@@ -425,8 +426,8 @@
             <div>更新周期：${esc(intervalLabel[s.update_interval || "24h"] || s.update_interval)}</div>
             <div>拉取方式：${s.use_socks5 ? "经 SOCKS5 代理" : "直连"}</div>
             <div>无效行：${s.invalid_count || 0} 条</div>
-            <div>最近更新：${s.last_success_at ? esc(formatDateTime(s.last_success_at)) : "尚未成功"}</div>
-            <div>下次更新：${s.next_update_at ? esc(formatDateTime(s.next_update_at)) : "手动"}</div>
+            <div>最近更新：${hasValidTime(s.last_success_at) ? esc(formatDateTime(s.last_success_at)) : "尚未成功"}</div>
+            <div>下次更新：${hasValidTime(s.next_update_at) ? esc(formatDateTime(s.next_update_at)) : "手动"}</div>
           </div>
           ${alerts.join("")}
           <div class="sub-actions">

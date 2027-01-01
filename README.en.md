@@ -190,7 +190,15 @@ curl -I --resolve github.com:443:192.168.1.53 https://github.com/       # Expect
 
 ---
 
-## 9. Upstream Attribution & License
+## 9. v1.0.0-rc.1 Feature Docs (Release Candidate — Pending Hardware Verification)
+
+- [Blacklist Subscription Format Spec](docs/subscription-format.md) · Example: [configs/blacklist.example.txt](configs/blacklist.example.txt)
+- [Nintendo Switch / Switch 2 Local Connectivity Check Guide](docs/nintendo-connectivity-check.md) (**not yet verified on real Switch hardware**)
+- [Lossless Upgrade & Rollback Guide](docs/upgrade-v1.0.0.md)
+
+---
+
+## 10. Upstream Attribution & License
 
 - **Upstream project**: [mosajjal/sniproxy](https://github.com/mosajjal/sniproxy) (`v2.5.0`, commit `c82caf725283a61778db840fe19c0c2938f9e98d`)
 - **Upstream sync guide**: [docs/upstream-sync.md](docs/upstream-sync.md)

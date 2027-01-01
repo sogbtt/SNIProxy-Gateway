@@ -582,7 +582,15 @@ docker restart sniproxy-gateway
 
 ---
 
-## 十二、上游致谢与开源协议
+## 十二、v1.0.0-rc.1 新功能文档（候选版本，待真机验收）
+
+- [黑名单订阅格式规范与社区维护指南](docs/subscription-format.md) · 示例文件：[configs/blacklist.example.txt](configs/blacklist.example.txt)
+- [Nintendo Switch / Switch 2 本地网络检测使用说明](docs/nintendo-connectivity-check.md)（**待真机验证**）
+- [从 v0.1.0-beta.2 无损升级至 v1.0.0-rc.1 与一键回滚说明](docs/upgrade-v1.0.0.md)
+
+---
+
+## 十三、上游致谢与开源协议
 
 - **上游项目**：[mosajjal/sniproxy](https://github.com/mosajjal/sniproxy)（基线版本 `v2.5.0`，commit `c82caf725283a61778db840fe19c0c2938f9e98d`）
 - **上游同步说明**：见 [docs/upstream-sync.md](docs/upstream-sync.md)
