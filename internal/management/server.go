@@ -163,11 +163,25 @@ func (s *Server) buildHandler() http.Handler {
 	// 1. 运行概览
 	mux.HandleFunc("/api/v1/overview", s.requireAuth(false, s.handleOverview))
 
+	// 1b. 待授权域名（日常访问决策入口）
+	mux.HandleFunc("/api/v1/pending", s.requireAuth(false, s.handlePendingDomains))
+	mux.HandleFunc("/api/v1/pending/whitelist", s.requireAuth(true, s.handlePendingWhitelist))
+	mux.HandleFunc("/api/v1/pending/blacklist", s.requireAuth(true, s.handlePendingBlacklist))
+
 	// 2. 域名白名单
 	mux.HandleFunc("/api/v1/domains", s.requireAuth(true, s.handleDomains))
 	mux.HandleFunc("/api/v1/domains/import", s.requireAuth(true, s.handleDomainsImport))
 	mux.HandleFunc("/api/v1/domains/export", s.requireAuth(false, s.handleDomainsExport))
 	mux.HandleFunc("/api/v1/domains/", s.requireAuth(true, s.handleDomainByID))
+
+	// 2b. 域名黑名单与远程订阅
+	mux.HandleFunc("/api/v1/blacklist", s.requireAuth(true, s.handleBlacklist))
+	mux.HandleFunc("/api/v1/blacklist/batch-delete", s.requireAuth(true, s.handleBlacklistBatchDelete))
+	mux.HandleFunc("/api/v1/blacklist/import", s.requireAuth(true, s.handleBlacklistImport))
+	mux.HandleFunc("/api/v1/blacklist/export", s.requireAuth(false, s.handleBlacklistExport))
+	mux.HandleFunc("/api/v1/blacklist/", s.requireAuth(true, s.handleBlacklistByID))
+	mux.HandleFunc("/api/v1/subscriptions", s.requireAuth(true, s.handleSubscriptions))
+	mux.HandleFunc("/api/v1/subscriptions/", s.requireAuth(true, s.handleSubscriptionByID))
 
 	// 3. 访问日志（重点功能）
 	mux.HandleFunc("/api/v1/logs", s.requireAuth(true, s.handleLogs))
@@ -177,8 +191,10 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("/api/v1/clients", s.requireAuth(true, s.handleClients))
 	mux.HandleFunc("/api/v1/clients/", s.requireAuth(true, s.handleClientByID))
 
-	// 5. 系统设置与备份恢复
+	// 5. 系统设置、本地网络检测与备份恢复
 	mux.HandleFunc("/api/v1/settings", s.requireAuth(true, s.handleSettings))
+	mux.HandleFunc("/api/v1/connectivity", s.requireAuth(true, s.handleConnectivity))
+	mux.HandleFunc("/api/v1/connectivity/selftest", s.requireAuth(true, s.handleConnectivitySelfTest))
 	mux.HandleFunc("/api/v1/backup/export", s.requireAuth(false, s.handleBackupExport))
 	mux.HandleFunc("/api/v1/backup/restore", s.requireAuth(true, s.handleBackupRestore))
 
@@ -461,12 +477,17 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	cfg := s.gw.Config()
 	sys := s.sysMon.Snapshot()
 
-	recentAll := s.gw.LogStore().Query(logging.Filter{Limit: 15})
-	recentDenied := s.gw.LogStore().Query(logging.Filter{Action: policy.ActionDeny, Limit: 15})
+	recentAll := s.gw.LogStore().Query(logging.Filter{HideBlacklist: true, Limit: 15})
+	recentDenied := s.gw.LogStore().Query(logging.Filter{Action: policy.ActionDeny, HideBlacklist: true, Limit: 15})
 
 	proxyAllowed := st.HTTPAllowed + st.HTTPSAllowed
 	proxyDenied := st.HTTPPolicyDenied + st.HTTPSPolicyDenied
 	upstreamFailed := st.HTTPUpstreamFailed + st.HTTPSUpstreamFailed
+
+	var corruptSubs []string
+	if sm := s.gw.SubscriptionManager(); sm != nil {
+		corruptSubs = sm.HasCorruptEnabledCache()
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "running",
@@ -477,18 +498,22 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"upstream_dns":    gateway.RedactURL(cfg.Network.UpstreamDNS),
 		"stats":           st,
 		"summary": map[string]any{
-			"dns_requests":    st.DNSRequests,
-			"dns_allowed":     st.DNSAllowed,
-			"dns_denied":      st.DNSDenied,
-			"proxy_allowed":   proxyAllowed,
-			"proxy_denied":    proxyDenied,
-			"upstream_failed": upstreamFailed,
-			"active_conns":    st.ActiveTotalConns,
+			"dns_requests":      st.DNSRequests,
+			"dns_allowed":       st.DNSAllowed,
+			"dns_denied":        st.DNSDenied,
+			"proxy_allowed":     proxyAllowed,
+			"proxy_denied":      proxyDenied,
+			"upstream_failed":   upstreamFailed,
+			"active_conns":      st.ActiveTotalConns,
+			"pending_count":     st.PendingDomainCount,
+			"blacklist_blocked": st.BlacklistBlocked,
+			"local_responses":   st.LocalResponses,
 		},
-		"system":        sys,
-		"recent_logs":   s.decorateLogs(recentAll, cfg),
-		"recent_denied": s.decorateLogs(recentDenied, cfg),
-		"build":         s.buildInfo,
+		"corrupt_subscriptions": corruptSubs,
+		"system":                sys,
+		"recent_logs":           s.decorateLogs(recentAll, cfg),
+		"recent_denied":         s.decorateLogs(recentDenied, cfg),
+		"build":                 s.buildInfo,
 	})
 }
 
@@ -502,8 +527,9 @@ func (s *Server) handleDomains(w http.ResponseWriter, r *http.Request) {
 		groupFilter := strings.TrimSpace(r.URL.Query().Get("group"))
 		enabledFilter := strings.TrimSpace(r.URL.Query().Get("enabled"))
 
+		snap := s.gw.PolicyEngine().LoadSnapshot()
 		groupSet := make(map[string]struct{})
-		items := make([]policy.DomainRule, 0, len(cfg.Domains))
+		items := make([]map[string]any, 0, len(cfg.Domains))
 		for _, d := range cfg.Domains {
 			if strings.TrimSpace(d.Group) != "" {
 				groupSet[d.Group] = struct{}{}
@@ -524,7 +550,22 @@ func (s *Server) handleDomains(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
-			items = append(items, d)
+			var conflict policy.ConflictInfo
+			if snap != nil && d.Enabled {
+				conflict = snap.CheckWhitelistRuleConflict(d)
+			}
+			items = append(items, map[string]any{
+				"id":                      d.ID,
+				"pattern":                 d.Pattern,
+				"match_type":              d.MatchType,
+				"include_apex":            d.IncludeApex,
+				"enabled":                 d.Enabled,
+				"group":                   d.Group,
+				"note":                    d.Note,
+				"overridden_by_blacklist": conflict.OverriddenByBlacklist,
+				"full_override":           conflict.FullOverride,
+				"blacklist_rules":         conflict.BlacklistRules,
+			})
 		}
 		groups := make([]string, 0, len(groupSet))
 		for g := range groupSet {
@@ -555,6 +596,13 @@ func (s *Server) handleDomains(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.ID == "" {
 			req.ID = newRuleID("dom")
+		}
+		if req.Enabled && req.MatchType == policy.MatchExact {
+			if norm, nErr := policy.NormalizeDomain(req.Pattern); nErr == nil {
+				if s.rejectIfBlacklisted(w, norm) {
+					return
+				}
+			}
 		}
 
 		var created policy.DomainRule
@@ -803,15 +851,18 @@ func (s *Server) handleDomainsExport(w http.ResponseWriter, r *http.Request) {
 
 type decoratedAccessEntry struct {
 	logging.AccessEntry
-	ReasonText        string `json:"reason_text"`
-	CanQuickWhitelist bool   `json:"can_quick_whitelist"`
-	AlreadyWhitelisted bool  `json:"already_whitelisted"`
+	Category           string `json:"category"`
+	ReasonText         string `json:"reason_text"`
+	CanQuickWhitelist  bool   `json:"can_quick_whitelist"`
+	AlreadyWhitelisted bool   `json:"already_whitelisted"`
+	IsBlacklisted      bool   `json:"is_blacklisted"`
 }
 
 type decoratedAggregatedEntry struct {
 	logging.AggregatedDomainEntry
 	LastReasonText     string `json:"last_reason_text"`
 	AlreadyWhitelisted bool   `json:"already_whitelisted"`
+	IsBlacklisted      bool   `json:"is_blacklisted"`
 }
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
@@ -827,30 +878,43 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 				limit = n
 			}
 		}
+		category := strings.ToLower(strings.TrimSpace(q.Get("category")))
+		hideBlacklist := true
+		if rawHide := strings.TrimSpace(q.Get("hide_blacklist")); rawHide != "" {
+			hideBlacklist = !strings.EqualFold(rawHide, "false")
+		}
+		if category == "blacklisted" {
+			hideBlacklist = false
+		}
 		filter := logging.Filter{
-			Protocol: q.Get("protocol"),
-			ClientIP: q.Get("client_ip"),
-			Domain:   q.Get("domain"),
-			Keyword:  q.Get("keyword"),
-			Limit:    limit,
+			Protocol:      q.Get("protocol"),
+			Category:      category,
+			HideBlacklist: hideBlacklist,
+			ClientIP:      q.Get("client_ip"),
+			Domain:        q.Get("domain"),
+			Keyword:       q.Get("keyword"),
+			Limit:         limit,
 		}
 		if strings.EqualFold(q.Get("only_denied"), "true") {
 			filter.Action = policy.ActionDeny
 		}
 
 		cfg := s.gw.Config()
+		snap := s.gw.PolicyEngine().LoadSnapshot()
 		if strings.EqualFold(q.Get("aggregate"), "true") {
 			agg := s.gw.LogStore().QueryAggregated(filter)
 			out := make([]decoratedAggregatedEntry, 0, len(agg))
 			for _, item := range agg {
 				already := isDomainAlreadyEnabled(cfg, item.Domain)
-				canQuick := item.CanQuickWhitelist && !already
+				isBlk := item.LastReason == policy.ReasonBlacklisted || (snap != nil && len(snap.CheckBlacklist(item.Domain)) > 0)
+				canQuick := item.CanQuickWhitelist && !already && !isBlk
 				entry := item
 				entry.CanQuickWhitelist = canQuick
 				out = append(out, decoratedAggregatedEntry{
 					AggregatedDomainEntry: entry,
 					LastReasonText:        reasonLabelZH(item.LastReason),
 					AlreadyWhitelisted:    already,
+					IsBlacklisted:         isBlk,
 				})
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -901,6 +965,10 @@ func (s *Server) handleLogsQuickWhitelist(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, "域名不合法，无法加入白名单："+err.Error())
 		return
 	}
+	// 后端强制校验：命中黑名单的域名严禁一键加白，必须先解除黑名单规则！
+	if s.rejectIfBlacklisted(w, norm) {
+		return
+	}
 	group := strings.TrimSpace(req.Group)
 	if group == "" {
 		group = "日志加白"
@@ -938,6 +1006,7 @@ func (s *Server) handleLogsQuickWhitelist(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.gw.LogStore().ResolvePending(norm)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"item":    rule,
 		"message": fmt.Sprintf("已将 %s 按精确匹配加入白名单并即时生效", norm),
@@ -945,20 +1014,25 @@ func (s *Server) handleLogsQuickWhitelist(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) decorateLogs(entries []logging.AccessEntry, cfg *gateway.Config) []decoratedAccessEntry {
+	snap := s.gw.PolicyEngine().LoadSnapshot()
 	out := make([]decoratedAccessEntry, 0, len(entries))
 	for _, e := range entries {
 		already := isDomainAlreadyEnabled(cfg, e.Domain)
+		norm, normErr := policy.NormalizeDomain(e.Domain)
+		isBlk := e.Reason == policy.ReasonBlacklisted || (snap != nil && normErr == nil && len(snap.CheckBlacklist(norm)) > 0)
 		canQuick := false
-		if !already && (e.Reason == policy.ReasonDomainNotWhitelisted || e.Reason == policy.ReasonEmptyWhitelist) {
-			if _, err := policy.NormalizeDomain(e.Domain); err == nil {
+		if !already && !isBlk && (e.Reason == policy.ReasonDomainNotWhitelisted || e.Reason == policy.ReasonEmptyWhitelist) {
+			if normErr == nil {
 				canQuick = true
 			}
 		}
 		out = append(out, decoratedAccessEntry{
 			AccessEntry:        e,
+			Category:           logging.CategoryOf(e),
 			ReasonText:         reasonLabelZH(e.Reason),
 			CanQuickWhitelist:  canQuick,
 			AlreadyWhitelisted: already,
+			IsBlacklisted:      isBlk,
 		})
 	}
 	return out
@@ -1358,6 +1432,12 @@ func reasonLabelZH(r policy.Reason) string {
 	switch r {
 	case policy.ReasonAllowed:
 		return "白名单放行"
+	case policy.ReasonLocalProbeResponse:
+		return "本地响应"
+	case policy.ReasonLocalProbeRejected:
+		return "本地检测拒绝"
+	case policy.ReasonBlacklisted:
+		return "黑名单拦截"
 	case policy.ReasonPolicyUninitialized:
 		return "策略未初始化"
 	case policy.ReasonClientEmptyWhitelist:
