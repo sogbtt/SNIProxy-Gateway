@@ -5,7 +5,7 @@
 #   日志目录: ${GATEWAY_DATA_DIR:-/opt/sniproxy-gateway}/logs    -> /var/log/sniproxy-gateway
 #
 # 默认路由控制说明：
-# - Docker Engine >= 28.0.0（API >= 1.48）且 Docker Compose >= v2.33.0（支持 gw_priority）：
+# - Docker Engine >= 28.0.0（API >= 1.48）且 Docker Compose >= v2.33.1（支持 gw_priority）：
 #     请叠加使用 docker-compose.gw-priority.yml 显式指定 Bridge 为默认出口：
 #       docker compose -f deployments/docker/docker-compose.yml \
 #                      -f deployments/docker/docker-compose.gw-priority.yml up -d

@@ -68,7 +68,7 @@ cat <<EOF
 
 1) 准备统一持久化目录与严格模式配置：
    mkdir -p ${DATA_DIR}/config ${DATA_DIR}/logs
-   cp configs/gateway.example.yaml ${DATA_DIR}/config/gateway.yaml
+   cp deployments/docker/gateway.minimal.yaml ${DATA_DIR}/config/gateway.yaml
    # 按需编辑 ${DATA_DIR}/config/gateway.yaml，确认：
    #   network.gateway_ipv4: "${LAN_GATEWAY_IP}"
    #   network.bind_dns_udp: "${LAN_GATEWAY_IP}:53"
@@ -78,7 +78,7 @@ cat <<EOF
    #   logging.access_log_file: "/var/log/sniproxy-gateway/access.jsonl"
 
 2) 启动单容器（Macvlan + Bridge 双网卡）：
-   # 若 Docker Engine >= 28.0.0 且 Docker Compose >= v2.33.0（支持 gw_priority，推荐）：
+   # 若 Docker Engine >= 28.0.0 且 Docker Compose >= v2.33.1（支持 gw_priority，推荐）：
    GATEWAY_DATA_DIR=${DATA_DIR} docker compose \\
      -f deployments/docker/docker-compose.yml \\
      -f deployments/docker/docker-compose.gw-priority.yml up -d

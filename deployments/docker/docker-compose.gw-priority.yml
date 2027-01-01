@@ -1,4 +1,4 @@
-# Docker Engine >= 28.0.0（API >= 1.48）且 Docker Compose >= v2.33.0 专用覆盖文件：
+# Docker Engine >= 28.0.0（API >= 1.48）且 Docker Compose >= v2.33.1 专用覆盖文件：
 # 显式通过 gw_priority 指定 Bridge 网卡 (00_gw_egress_bridge) 为容器默认出口，
 # 避免依赖网络名字典序推断默认网关。
 #
