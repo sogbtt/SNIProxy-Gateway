@@ -57,6 +57,7 @@ jobs:
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ !contains(github.ref, '-') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
             type=raw,value=beta,enable=${{ contains(github.ref_name, 'beta') }}

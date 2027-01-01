@@ -66,6 +66,34 @@ jobs:
             VERSION=${{ steps.info.outputs.tag }}
             COMMIT=${{ steps.info.outputs.commit }}
 
+      - name: Verify ELF architecture inside both offline tarballs
+        run: |
+          python3 - <<'PY'
+          import io, json, struct, tarfile
+          checks = {
+              "release-assets/sniproxy-gateway-${{ steps.info.outputs.tag }}-linux-amd64.tar": ("amd64", 0x3e),
+              "release-assets/sniproxy-gateway-${{ steps.info.outputs.tag }}-linux-arm64.tar": ("arm64", 0xb7),
+          }
+          for path, (want_arch, want_machine) in checks.items():
+              found = False
+              with tarfile.open(path, "r:*") as tf:
+                  manifest = json.load(tf.extractfile("manifest.json"))
+                  cfg = json.load(tf.extractfile(manifest[0]["Config"]))
+                  assert cfg.get("architecture") == want_arch, f"{path}: config arch={cfg.get('architecture')} != {want_arch}"
+                  for layer in manifest[0]["Layers"]:
+                      data = tf.extractfile(layer).read()
+                      with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as ltf:
+                          for m in ltf.getmembers():
+                              if m.name.lstrip("./") == "sniproxy" and m.isfile():
+                                  hdr = ltf.extractfile(m).read(20)
+                                  assert hdr[:4] == b"\x7fELF", f"{path}: not ELF"
+                                  e_machine = struct.unpack("<H", hdr[18:20])[0]
+                                  assert e_machine == want_machine, f"{path}: ELF e_machine={hex(e_machine)} != {hex(want_machine)}"
+                                  print(f"[OK] {path}: arch={want_arch}, ELF e_machine={hex(e_machine)}, size={m.size}")
+                                  found = True
+              assert found, f"{path}: /sniproxy binary not found"
+          PY
+
       - name: Copy deployment configs and generate SHA256SUMS.txt
         run: |
           mkdir -p release-assets
@@ -76,8 +104,8 @@ jobs:
           cp configs/gateway.example.yaml release-assets/
           cp docs/deployment-zh.md release-assets/
           cd release-assets
-          sha256sum * > SHA256SUMS.txt
-          ls -lh
+          sha256sum .env.example * > SHA256SUMS.txt
+          ls -la
           cat SHA256SUMS.txt
 
       - name: Upload assets to GitHub Release
@@ -85,4 +113,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "${{ steps.info.outputs.tag }}" release-assets/* --clobber
+          gh release upload "${{ steps.info.outputs.tag }}" release-assets/.env.example release-assets/* --clobber
