@@ -14,6 +14,7 @@ import (
 
 	prometheusmetrics "github.com/deathowl/go-metrics-prometheus"
 	"github.com/mosajjal/sniproxy/v2/internal/gateway"
+	"github.com/mosajjal/sniproxy/v2/internal/management"
 	sniproxy "github.com/mosajjal/sniproxy/v2/pkg"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -124,6 +125,28 @@ func runStrictGateway(cfgPath string, prof string) error {
 
 	// 注册平台相关的热重载信号（Unix: SIGHUP）
 	startReloadSignalWatcher(ctx, gw, logger)
+
+	// 按配置启动独立端口的中文 Web 管理后台（仅受信任管理设备可访问，独立于代理客户端授权）
+	if gwCfg.Management.Enabled {
+		mgmtSrv, err := management.NewServer(management.Options{
+			Gateway:      gw,
+			AuthFile:     gwCfg.Management.AuthFile,
+			InitPassword: os.Getenv("SNIPROXY_MANAGEMENT_INIT_PASSWORD"),
+			BuildInfo: management.BuildInfo{
+				Version: version,
+				Commit:  commit,
+			},
+			Logger: logger,
+		})
+		if err != nil {
+			return fmt.Errorf("failed to initialize management web server: %w", err)
+		}
+		go func() {
+			if err := mgmtSrv.ListenAndServe(ctx, gwCfg.Management.Bind); err != nil {
+				logger.Error().Err(err).Str("bind", gwCfg.Management.Bind).Msg("management web server exited with error")
+			}
+		}()
+	}
 
 	// 所有安全策略已同步初始化完毕，正式开启对外监听。
 	for _, addr := range proxyCfg.BindHTTPListeners {

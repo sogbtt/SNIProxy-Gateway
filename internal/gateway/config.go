@@ -58,12 +58,23 @@ const (
 
 // Config 定义 SNIProxy-Gateway 严格隔离网关的统一持久化配置。
 type Config struct {
-	Mode    string              `yaml:"mode" json:"mode"`
-	Network NetworkConfig       `yaml:"network" json:"network"`
-	DNS     DNSConfig           `yaml:"dns" json:"dns"`
-	Logging LoggingConfig       `yaml:"logging" json:"logging"`
-	Clients []policy.ClientRule `yaml:"clients" json:"clients"`
-	Domains []policy.DomainRule `yaml:"domains" json:"domains"`
+	Mode       string              `yaml:"mode" json:"mode"`
+	Network    NetworkConfig       `yaml:"network" json:"network"`
+	DNS        DNSConfig           `yaml:"dns" json:"dns"`
+	Logging    LoggingConfig       `yaml:"logging" json:"logging"`
+	Management ManagementConfig    `yaml:"management,omitempty" json:"management,omitempty"`
+	Clients    []policy.ClientRule `yaml:"clients" json:"clients"`
+	Domains    []policy.DomainRule `yaml:"domains" json:"domains"`
+}
+
+// ManagementConfig 定义内置中文 Web 管理后台的独立监听、认证与受信任来源控制。
+// 注意：allowed_cidrs 完全独立于代理客户端 clients 白名单，避免受限设备（如 PS5）访问管理后台。
+type ManagementConfig struct {
+	Enabled         bool     `yaml:"enabled" json:"enabled"`
+	Bind            string   `yaml:"bind,omitempty" json:"bind,omitempty"`
+	AuthFile        string   `yaml:"auth_file,omitempty" json:"auth_file,omitempty"`
+	AllowedCIDRs    []string `yaml:"allowed_cidrs,omitempty" json:"allowed_cidrs,omitempty"`
+	SessionTTLHours int      `yaml:"session_ttl_hours,omitempty" json:"session_ttl_hours,omitempty"`
 }
 
 // NetworkConfig 定义网络监听、局域网网关地址、出站接口、IP 版本及独立上游配置。
@@ -185,6 +196,19 @@ func (c *Config) normalizeDefaults() {
 	if c.Logging.MaxFileMB <= 0 {
 		c.Logging.MaxFileMB = 10
 	}
+	if c.Management.Enabled {
+		c.Management.Bind = strings.TrimSpace(c.Management.Bind)
+		if c.Management.Bind == "" {
+			if strings.TrimSpace(c.Network.GatewayIPv4) != "" {
+				c.Management.Bind = net.JoinHostPort(strings.TrimSpace(c.Network.GatewayIPv4), "8088")
+			} else {
+				c.Management.Bind = "192.168.1.53:8088"
+			}
+		}
+		if c.Management.SessionTTLHours <= 0 {
+			c.Management.SessionTTLHours = 12
+		}
+	}
 }
 
 // Validate 对严格模式配置做完整校验，确保不会以开放或非法状态启动。
@@ -299,6 +323,24 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	// 严格校验管理后台配置：启用时必须明确限定受信任管理来源 IP/CIDR（Fail-Closed，绝不默认开放给全部来源）。
+	if c.Management.Enabled {
+		if _, _, err := net.SplitHostPort(c.Management.Bind); err != nil {
+			return fmt.Errorf("invalid management.bind %q: %w", c.Management.Bind, err)
+		}
+		if len(c.Management.AllowedCIDRs) == 0 {
+			return errors.New("management.enabled=true requires at least one management.allowed_cidrs entry (fail-closed)")
+		}
+		for i, raw := range c.Management.AllowedCIDRs {
+			if _, err := ParseManagementCIDR(raw); err != nil {
+				return fmt.Errorf("invalid management.allowed_cidrs[%d] %q: %w", i, raw, err)
+			}
+		}
+		if c.Management.SessionTTLHours < 1 || c.Management.SessionTTLHours > 720 {
+			return fmt.Errorf("management.session_ttl_hours must be between 1 and 720, got %d", c.Management.SessionTTLHours)
+		}
+	}
+
 	// 校验所有策略规则语法（空白名单本身合法，将在运行期按 Fail-Closed 拒绝全部请求）。
 	if _, err := policy.CompileSnapshot(c.ToPolicyConfig(nil), 0); err != nil {
 		return fmt.Errorf("invalid policy rules: %w", err)
@@ -380,7 +422,38 @@ func DetectRestartRequiredChanges(current, next *Config) []string {
 	checkStr("logging.access_log_file", current.Logging.AccessLogFile, next.Logging.AccessLogFile)
 	checkInt("logging.max_entries", current.Logging.MaxEntries, next.Logging.MaxEntries)
 	checkInt("logging.max_file_mb", current.Logging.MaxFileMB, next.Logging.MaxFileMB)
+	if current.Management.Enabled != next.Management.Enabled {
+		changed = append(changed, "management.enabled")
+	}
+	checkStr("management.bind", current.Management.Bind, next.Management.Bind)
+	checkStr("management.auth_file", current.Management.AuthFile, next.Management.AuthFile)
 	return changed
+}
+
+// ParseManagementCIDR 解析管理接口受信任设备来源 IP 或 CIDR（自动 Unmap）。
+func ParseManagementCIDR(raw string) (netip.Prefix, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return netip.Prefix{}, errors.New("empty CIDR/IP")
+	}
+	if strings.Contains(raw, "/") {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return netip.Prefix{}, err
+		}
+		addr := p.Addr().Unmap()
+		bits := p.Bits()
+		if p.Addr().Is4In6() && bits >= 96 {
+			bits -= 96
+		}
+		return netip.PrefixFrom(addr, bits).Masked(), nil
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	addr = addr.Unmap()
+	return netip.PrefixFrom(addr, addr.BitLen()), nil
 }
 
 // Clone 深拷贝配置对象，避免外部切片修改影响运行态。
@@ -388,6 +461,7 @@ func (c *Config) Clone() *Config {
 	cp := *c
 	cp.Network.BindHTTPAdditional = append([]string(nil), c.Network.BindHTTPAdditional...)
 	cp.Network.BindHTTPSAdditional = append([]string(nil), c.Network.BindHTTPSAdditional...)
+	cp.Management.AllowedCIDRs = append([]string(nil), c.Management.AllowedCIDRs...)
 	cp.Clients = append([]policy.ClientRule(nil), c.Clients...)
 	cp.Domains = append([]policy.DomainRule(nil), c.Domains...)
 	if c.DNS.SuppressQUICDNS != nil {

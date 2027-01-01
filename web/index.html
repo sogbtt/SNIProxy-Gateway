@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>SNIProxy-Gateway · 局域网白名单隔离网关</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <!-- 登录 / 首次初始化视图 -->
+  <div id="auth-view" class="auth-screen hidden">
+    <div class="auth-card">
+      <div class="brand-mark">
+        <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8">
+          <path d="M12 3l7.5 3v5.5c0 4.8-3.2 8.9-7.5 10.5-4.3-1.6-7.5-5.7-7.5-10.5V6L12 3z"/>
+          <path d="M9.2 12.2l2 2 3.8-4.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <h1 class="auth-title">SNIProxy-Gateway</h1>
+      <p id="auth-subtitle" class="auth-subtitle">局域网严格白名单隔离网关</p>
+
+      <form id="auth-setup-form" class="auth-form hidden">
+        <div class="field">
+          <label for="setup-password">设置管理员密码（至少 8 位）</label>
+          <input id="setup-password" type="password" autocomplete="new-password" placeholder="请输入强密码" required minlength="8">
+        </div>
+        <div class="field">
+          <label for="setup-password-confirm">确认管理员密码</label>
+          <input id="setup-password-confirm" type="password" autocomplete="new-password" placeholder="再次输入密码" required minlength="8">
+        </div>
+        <p class="field-hint">管理员密码将使用 scrypt 独立哈希存储于 auth.json，不会随配置备份或日志泄露。</p>
+        <div id="setup-error" class="form-error hidden"></div>
+        <button type="submit" class="btn btn-primary btn-block">完成初始化并进入后台</button>
+      </form>
+
+      <form id="auth-login-form" class="auth-form hidden">
+        <div class="field">
+          <label for="login-password">管理员密码</label>
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="请输入管理员密码" required>
+        </div>
+        <div id="login-error" class="form-error hidden"></div>
+        <button type="submit" class="btn btn-primary btn-block">登录管理后台</button>
+      </form>
+
+      <div id="auth-version" class="auth-footnote"></div>
+    </div>
+  </div>
+
+  <!-- 主应用界面 -->
+  <div id="app-view" class="app-shell hidden">
+    <!-- 桌面端毛玻璃侧边栏 -->
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="sidebar-logo">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9">
+            <path d="M12 3l7.5 3v5.5c0 4.8-3.2 8.9-7.5 10.5-4.3-1.6-7.5-5.7-7.5-10.5V6L12 3z"/>
+            <path d="M9.2 12.2l2 2 3.8-4.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div>
+          <div class="sidebar-title">SNIProxy-Gateway</div>
+          <div class="sidebar-sub">严格白名单隔离模式</div>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="主导航">
+        <button class="nav-item active" data-tab="overview">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.8"/><rect x="14" y="3" width="7" height="7" rx="1.8"/><rect x="3" y="14" width="7" height="7" rx="1.8"/><rect x="14" y="14" width="7" height="7" rx="1.8"/></svg>
+          <span>运行概览</span>
+        </button>
+        <button class="nav-item" data-tab="domains">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+          <span>域名白名单</span>
+        </button>
+        <button class="nav-item" data-tab="logs">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h16M4 18h10" stroke-linecap="round"/></svg>
+          <span>访问日志</span>
+        </button>
+        <button class="nav-item" data-tab="clients">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4" stroke-linecap="round"/></svg>
+          <span>客户端管理</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3h.1a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z"/></svg>
+          <span>系统设置</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div id="sidebar-status-pill" class="status-pill ok">
+          <span class="dot"></span>
+          <span>服务运行中</span>
+        </div>
+        <button id="btn-logout" class="btn btn-ghost btn-sm">退出登录</button>
+      </div>
+    </aside>
+
+    <!-- 移动端顶栏 -->
+    <header class="mobile-header">
+      <div class="mobile-brand">
+        <span class="dot live"></span>
+        <span>SNIProxy-Gateway</span>
+      </div>
+      <button id="btn-logout-mobile" class="btn btn-ghost btn-sm">退出</button>
+    </header>
+
+    <!-- 主内容区 -->
+    <main class="main-content">
+      <!-- 待重启持久告警横幅 -->
+      <div id="restart-banner" class="restart-banner hidden">
+        <div class="restart-banner-text">
+          <strong>需要重启容器：</strong>部分配置已安全写入磁盘，将在重启容器后生效（变更项：<span id="restart-banner-fields"></span>）。
+        </div>
+      </div>
+
+      <!-- 页面 1：运行概览 -->
+      <section id="page-overview" class="page active">
+        <div class="page-head">
+          <div>
+            <h2>运行概览</h2>
+            <p class="page-desc" id="ov-meta">正在读取网关实时状态…</p>
+          </div>
+          <div class="page-actions">
+            <button id="btn-refresh-overview" class="btn btn-secondary">刷新数据</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="card kpi-card">
+            <div class="kpi-label">服务状态与运行时间</div>
+            <div class="kpi-value" id="ov-uptime">--</div>
+            <div class="kpi-sub" id="ov-mode-detail">严格白名单 · Fail-Closed</div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">进程 CPU 占用</div>
+            <div class="kpi-value" id="ov-cpu">--%</div>
+            <div class="kpi-sub" id="ov-cpu-sub">-- 核 · -- 协程</div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">进程内存占用</div>
+            <div class="kpi-value" id="ov-mem">-- MB</div>
+            <div class="kpi-sub" id="ov-mem-sub">Heap -- MB</div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">当前活动连接</div>
+            <div class="kpi-value" id="ov-active">0</div>
+            <div class="kpi-sub" id="ov-active-sub">HTTP 0 · HTTPS 0</div>
+          </div>
+        </div>
+
+        <div class="kpi-grid kpi-grid-traffic">
+          <div class="card stat-card">
+            <div class="kpi-label">DNS 查询量</div>
+            <div class="stat-num" id="ov-dns-total">0</div>
+            <div class="stat-split">放行 <b id="ov-dns-allow" class="text-green">0</b> · 拦截 <b id="ov-dns-deny" class="text-red">0</b></div>
+          </div>
+          <div class="card stat-card">
+            <div class="kpi-label">代理放行量</div>
+            <div class="stat-num text-green" id="ov-proxy-allow">0</div>
+            <div class="stat-split" id="ov-proxy-allow-sub">HTTP 0 · HTTPS 0</div>
+          </div>
+          <div class="card stat-card">
+            <div class="kpi-label">策略拦截量</div>
+            <div class="stat-num text-red" id="ov-proxy-deny">0</div>
+            <div class="stat-split" id="ov-proxy-deny-sub">HTTP 0 · HTTPS 0</div>
+          </div>
+          <div class="card stat-card">
+            <div class="kpi-label">上游连接/解析失败</div>
+            <div class="stat-num text-orange" id="ov-upstream-fail">0</div>
+            <div class="stat-split" id="ov-upstream-fail-sub">HTTP 0 · HTTPS 0</div>
+          </div>
+        </div>
+
+        <div class="split-grid">
+          <div class="card">
+            <div class="card-head">
+              <h3>最近访问记录</h3>
+              <button class="btn-link" data-jump="logs">查看全部日志</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>时间</th><th>设备 IP</th><th>域名</th><th>协议</th><th>结果</th></tr>
+                </thead>
+                <tbody id="ov-recent-all">
+                  <tr><td colspan="5" class="empty-cell">暂无访问记录</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>最近拦截记录</h3>
+              <button class="btn-link" data-jump="logs-denied">仅看拦截</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>时间</th><th>设备 IP</th><th>域名</th><th>原因</th><th>操作</th></tr>
+                </thead>
+                <tbody id="ov-recent-denied">
+                  <tr><td colspan="5" class="empty-cell">暂无拦截记录</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 页面 2：域名白名单 -->
+      <section id="page-domains" class="page">
+        <div class="page-head">
+          <div>
+            <h2>域名白名单</h2>
+            <p class="page-desc">DNS、HTTP 与 HTTPS 共用此白名单，修改后即时原子热生效并持久化。</p>
+          </div>
+          <div class="page-actions">
+            <button id="btn-domain-add" class="btn btn-primary">新增域名</button>
+            <button id="btn-domain-import" class="btn btn-secondary">批量导入</button>
+            <button id="btn-domain-export-json" class="btn btn-secondary">导出 JSON</button>
+            <button id="btn-domain-export-txt" class="btn btn-secondary">导出文本</button>
+          </div>
+        </div>
+
+        <div class="card toolbar-card">
+          <div class="toolbar">
+            <input id="domain-search" class="input" type="search" placeholder="搜索域名、分组或备注…">
+            <select id="domain-group-filter" class="select">
+              <option value="">全部分组</option>
+            </select>
+            <select id="domain-enabled-filter" class="select">
+              <option value="">全部状态</option>
+              <option value="true">仅已启用</option>
+              <option value="false">仅已禁用</option>
+            </select>
+            <span id="domain-count-badge" class="count-pill">共 0 条</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>域名规则</th>
+                  <th>匹配方式</th>
+                  <th>分组</th>
+                  <th>备注</th>
+                  <th>状态</th>
+                  <th class="col-actions">操作</th>
+                </tr>
+              </thead>
+              <tbody id="domains-tbody">
+                <tr><td colspan="6" class="empty-cell">加载中…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 页面 3：访问日志（重点功能） -->
+      <section id="page-logs" class="page">
+        <div class="page-head">
+          <div>
+            <h2>访问日志</h2>
+            <p class="page-desc">实时观测受限设备访问与拦截详情，对域名未授权拦截支持一键精确加白。</p>
+          </div>
+          <div class="page-actions">
+            <button id="btn-logs-toggle-live" class="btn btn-secondary">
+              <span id="live-dot" class="dot live"></span>
+              <span id="live-label">暂停刷新</span>
+            </button>
+            <button id="btn-logs-refresh" class="btn btn-secondary">立即刷新</button>
+            <button id="btn-logs-clear" class="btn btn-danger-ghost">清空日志</button>
+          </div>
+        </div>
+
+        <div class="card toolbar-card">
+          <div class="toolbar toolbar-wrap">
+            <input id="log-filter-client" class="input input-sm" type="text" placeholder="按设备 IP 筛选">
+            <input id="log-filter-domain" class="input" type="text" placeholder="按域名关键词筛选">
+            <select id="log-filter-proto" class="select">
+              <option value="">全部协议</option>
+              <option value="dns">DNS</option>
+              <option value="http">HTTP</option>
+              <option value="https">HTTPS</option>
+            </select>
+            <label class="switch-label">
+              <input id="log-only-denied" type="checkbox">
+              <span class="switch-ui"></span>
+              <span>仅看拦截</span>
+            </label>
+            <label class="switch-label">
+              <input id="log-aggregate" type="checkbox">
+              <span class="switch-ui"></span>
+              <span>同域名合并统计</span>
+            </label>
+            <span id="log-total-pill" class="count-pill">缓冲 0 条</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead id="logs-thead">
+                <tr>
+                  <th>时间</th>
+                  <th>设备 IP</th>
+                  <th>请求域名</th>
+                  <th>协议</th>
+                  <th>结果</th>
+                  <th>具体原因</th>
+                  <th class="col-actions">操作</th>
+                </tr>
+              </thead>
+              <tbody id="logs-tbody">
+                <tr><td colspan="7" class="empty-cell">暂无访问日志</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 页面 4：客户端管理 -->
+      <section id="page-clients" class="page">
+        <div class="page-head">
+          <div>
+            <h2>客户端管理</h2>
+            <p class="page-desc">仅此处启用列表中的局域网设备可使用隔离网关 DNS 与代理服务（独立于管理后台访问控制）。</p>
+          </div>
+          <div class="page-actions">
+            <button id="btn-client-add" class="btn btn-primary">新增设备</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>设备名称</th>
+                  <th>IP / CIDR</th>
+                  <th>备注</th>
+                  <th>最近活动</th>
+                  <th>访问统计（总/放行/拦截）</th>
+                  <th>状态</th>
+                  <th class="col-actions">操作</th>
+                </tr>
+              </thead>
+              <tbody id="clients-tbody">
+                <tr><td colspan="7" class="empty-cell">加载中…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 页面 5：系统设置 -->
+      <section id="page-settings" class="page">
+        <div class="page-head">
+          <div>
+            <h2>系统设置</h2>
+            <p class="page-desc">热更新项保存后即时生效；带有「需重启」标识的设置需确认写入磁盘并重启容器。</p>
+          </div>
+        </div>
+
+        <form id="settings-form" class="settings-stack">
+          <div class="card settings-card">
+            <h3>上游 DNS 与代理出网</h3>
+            <div class="form-grid">
+              <div class="field">
+                <label for="set-upstream-dns">独立上游 DNS URI</label>
+                <input id="set-upstream-dns" class="input mono" type="text" required placeholder="https://dns.alidns.com/dns-query">
+                <p class="field-hint">支持 udp://、tcp://、tcp-tls://、https://、quic://，严禁指向网关自身。</p>
+              </div>
+              <div class="field">
+                <label for="set-upstream-socks5">上游 SOCKS5 代理（可选）</label>
+                <input id="set-upstream-socks5" class="input mono" type="text" placeholder="socks5://172.28.0.1:7890">
+                <p class="field-hint">留空直连出网；填写后失败直接报错，绝不静默降级直连。</p>
+              </div>
+              <div class="field field-inline">
+                <label class="switch-label">
+                  <input id="set-dns-over-socks5" type="checkbox">
+                  <span class="switch-ui"></span>
+                  <span>上游 DNS 经 SOCKS5 查询（仅支持 tcp/tls/https，禁 udp/quic）</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="card settings-card">
+            <h3>DNS 拒答与 IPv6 / QUIC 策略</h3>
+            <div class="form-grid">
+              <div class="field">
+                <label for="set-reject-rcode">非白名单本地拒答码</label>
+                <select id="set-reject-rcode" class="select">
+                  <option value="NXDOMAIN">NXDOMAIN（域名不存在，推荐）</option>
+                  <option value="REFUSED">REFUSED（明确拒绝）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="set-ip-mode">IPv4 / IPv6 策略</label>
+                <select id="set-ip-mode" class="select">
+                  <option value="ipv4_only">仅 IPv4（推荐，防止 IPv6 旁路）</option>
+                  <option value="ipv4_preferred">IPv4 优先（双栈）</option>
+                  <option value="ipv6_preferred">IPv6 优先（双栈）</option>
+                  <option value="ipv6_only">仅 IPv6</option>
+                  <option value="any">自动（双栈）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="set-gateway-ipv4">网关局域网 IPv4</label>
+                <input id="set-gateway-ipv4" class="input mono" type="text" placeholder="192.168.1.53">
+              </div>
+              <div class="field">
+                <label for="set-gateway-ipv6">网关局域网 IPv6（可选）</label>
+                <input id="set-gateway-ipv6" class="input mono" type="text" placeholder="留空表示不返回 AAAA">
+              </div>
+              <div class="field">
+                <label for="set-answer-ttl">白名单 DNS 应答 TTL（秒）</label>
+                <input id="set-answer-ttl" class="input" type="number" min="1" max="86400">
+              </div>
+              <div class="field field-inline">
+                <label class="switch-label">
+                  <input id="set-suppress-quic" type="checkbox">
+                  <span class="switch-ui"></span>
+                  <span>抑制 HTTPS(65) / SVCB(64) 记录（防止 QUIC/ECH 绕过 SNI）</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="card settings-card">
+            <h3>日志容量、保留周期与管理访问控制</h3>
+            <div class="form-grid">
+              <div class="field">
+                <label for="set-log-level">运行日志等级</label>
+                <select id="set-log-level" class="select">
+                  <option value="debug">debug</option>
+                  <option value="info">info（推荐）</option>
+                  <option value="warn">warn</option>
+                  <option value="error">error</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="set-retention-days">日志保留周期（天）</label>
+                <input id="set-retention-days" class="input" type="number" min="0" max="365">
+              </div>
+              <div class="field">
+                <label for="set-max-entries">内存日志容量上限（条）<span class="badge-restart">需重启</span></label>
+                <input id="set-max-entries" class="input" type="number" min="100" max="200000">
+              </div>
+              <div class="field">
+                <label for="set-max-file-mb">单日志文件滚动上限（MB）<span class="badge-restart">需重启</span></label>
+                <input id="set-max-file-mb" class="input" type="number" min="1" max="500">
+              </div>
+              <div class="field">
+                <label for="set-log-file">访问日志落盘路径（可选）<span class="badge-restart">需重启</span></label>
+                <input id="set-log-file" class="input mono" type="text" placeholder="/var/log/sniproxy-gateway/access.jsonl">
+              </div>
+              <div class="field">
+                <label for="set-mgmt-bind">管理后台监听地址 <span class="badge-restart">需重启</span></label>
+                <input id="set-mgmt-bind" class="input mono" type="text" placeholder="192.168.1.53:8088">
+              </div>
+              <div class="field">
+                <label for="set-session-ttl">登录会话有效期（小时）</label>
+                <input id="set-session-ttl" class="input" type="number" min="1" max="720">
+              </div>
+              <div class="field field-full">
+                <label for="set-mgmt-allowed">受信任管理设备 IP / CIDR（每行一条，独立于代理客户端白名单）</label>
+                <textarea id="set-mgmt-allowed" class="textarea mono" rows="3" placeholder="192.168.1.10/32&#10;127.0.0.1/32"></textarea>
+              </div>
+            </div>
+            <div class="card-footer-actions">
+              <button type="submit" class="btn btn-primary">保存系统设置</button>
+            </div>
+          </div>
+        </form>
+
+        <div class="split-grid settings-bottom-grid">
+          <div class="card settings-card">
+            <h3>修改管理员密码</h3>
+            <form id="password-form" class="stack-form">
+              <div class="field">
+                <label for="pwd-old">当前密码</label>
+                <input id="pwd-old" class="input" type="password" autocomplete="current-password" required>
+              </div>
+              <div class="field">
+                <label for="pwd-new">新密码（至少 8 位）</label>
+                <input id="pwd-new" class="input" type="password" autocomplete="new-password" required minlength="8">
+              </div>
+              <div class="field">
+                <label for="pwd-confirm">确认新密码</label>
+                <input id="pwd-confirm" class="input" type="password" autocomplete="new-password" required minlength="8">
+              </div>
+              <button type="submit" class="btn btn-primary">更新管理员密码</button>
+            </form>
+          </div>
+
+          <div class="card settings-card">
+            <h3>配置备份与恢复</h3>
+            <p class="field-hint">导出的 YAML 备份仅包含白名单、客户端及网络策略，绝不包含管理员密码哈希或会话凭据。</p>
+            <div class="backup-actions">
+              <button id="btn-backup-export" class="btn btn-secondary">下载配置备份 (.yaml)</button>
+              <label class="btn btn-secondary file-btn">
+                选择备份文件导入
+                <input id="backup-file-input" type="file" accept=".yaml,.yml,text/yaml,text/plain" hidden>
+              </label>
+            </div>
+            <div class="field" style="margin-top: 12px;">
+              <label for="backup-yaml-text">或粘贴 YAML 配置恢复</label>
+              <textarea id="backup-yaml-text" class="textarea mono" rows="4" placeholder="粘贴完整 gateway.yaml 内容…"></textarea>
+            </div>
+            <button id="btn-backup-restore" class="btn btn-primary">校验并恢复配置</button>
+          </div>
+        </div>
+
+        <div class="card settings-card">
+          <h3>软件版本与上游基线信息</h3>
+          <div id="version-info-grid" class="info-grid"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 移动端 iOS 风格底部 Tab Bar -->
+    <nav class="mobile-tabbar" aria-label="移动端导航">
+      <button class="tab-item active" data-tab="overview">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.8"/><rect x="14" y="3" width="7" height="7" rx="1.8"/><rect x="3" y="14" width="7" height="7" rx="1.8"/><rect x="14" y="14" width="7" height="7" rx="1.8"/></svg>
+        <span>概览</span>
+      </button>
+      <button class="tab-item" data-tab="domains">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18"/></svg>
+        <span>白名单</span>
+      </button>
+      <button class="tab-item" data-tab="logs">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h16M4 18h10" stroke-linecap="round"/></svg>
+        <span>日志</span>
+      </button>
+      <button class="tab-item" data-tab="clients">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4" stroke-linecap="round"/></svg>
+        <span>客户端</span>
+      </button>
+      <button class="tab-item" data-tab="settings">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1" stroke-linecap="round"/></svg>
+        <span>设置</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- 通用模态框 -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-title">标题</h3>
+        <button id="modal-close" class="icon-btn" aria-label="关闭">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- Toast 轻提示 -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>
